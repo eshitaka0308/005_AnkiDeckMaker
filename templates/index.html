@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anki Deck Maker</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="page-header">
+    <div>
+      <p class="eyebrow">LOCAL WORKSPACE TOOL</p>
+      <h1>Anki Deck Maker</h1>
+      <p>撮影・語彙データの整理・Ankiデッキ作成をローカルで行います。</p>
+    </div>
+    <span class="local-badge">このPC内で処理</span>
+  </header>
+
+  <main>
+    <section class="panel" id="photo-section">
+      <div class="section-heading">
+        <div><p class="step">01 / PHOTO</p><h2>写真を撮影・保存</h2></div>
+        <p>写真は <code>Data/Photo</code> に保存されます。</p>
+      </div>
+      <div class="camera-layout">
+        <div>
+          <div class="camera-options">
+            <label for="camera-resolution">撮影解像度</label>
+            <select id="camera-resolution">
+              <option value="640x480">640 × 480（VGA）</option>
+              <option value="1280x720">1280 × 720（HD）</option>
+              <option value="1920x1080" selected>1920 × 1080（Full HD・推奨）</option>
+              <option value="auto">カメラ標準</option>
+            </select>
+            <span class="hint">カメラの対応状況により、実際の解像度は選択値と異なる場合があります。</span>
+          </div>
+          <video id="camera" autoplay playsinline muted></video>
+          <canvas id="capture-canvas" hidden></canvas>
+          <div class="button-row">
+            <button id="start-camera" class="button secondary">カメラを起動</button>
+            <button id="take-photo" class="button primary" disabled>撮影して保存</button>
+            <button id="stop-camera" class="button secondary" disabled>停止</button>
+          </div>
+          <label class="upload-label">
+            または画像を選択
+            <input id="photo-upload" type="file" accept="image/jpeg,image/png,image/webp" multiple>
+          </label>
+        </div>
+        <div class="photo-side">
+          <div class="section-heading compact"><h3>保存済みの写真</h3><button id="refresh-photos" class="text-button">更新</button></div>
+          <div id="photo-list" class="photo-list"></div>
+        </div>
+      </div>
+      <p id="photo-status" class="status" role="status"></p>
+    </section>
+
+    <section class="panel">
+      <div class="section-heading">
+        <div><p class="step">02 / CSV</p><h2>単語を読み取り、CSVを作成</h2></div>
+        <p>保存済みCSVを選び、OCR結果を確認してからマージします。</p>
+      </div>
+      <div class="notice">
+        <strong>Copilot Chatを使う場合</strong>
+        <p>表示するプロンプトには選択した画像のパス、OCR結果、列マッピング結果が含まれます。画像をチャットに貼り付けず、VS Codeからワークスペースの写真を参照します。AI APIは使用しません。</p>
+      </div>
+      <div class="workflow-step">
+        <h3>1. 保存済みCSVを選択して読み込む</h3>
+        <div class="ocr-row">
+          <label for="csv-file">保存済みCSV</label>
+          <select id="csv-file"><option value="">CSVを選択</option></select>
+          <button id="load-csv" class="button secondary">選択したCSVを読み込む</button>
+          <a id="download-csv" class="button secondary" hidden>選択CSVをダウンロード</a>
+        </div>
+        <p id="csv-file-status" class="status" role="status"></p>
+        <label class="field-label" for="csv-content">読み込んだCSV</label>
+        <textarea id="csv-content" class="csv-editor" spellcheck="false" aria-label="読み込んだCSV" readonly></textarea>
+      </div>
+      <div class="workflow-step">
+        <h3>2. 写真を選択してローカルOCRを実行</h3>
+        <div class="ocr-row">
+          <label for="ocr-photo">OCRする写真</label>
+          <select id="ocr-photo"><option value="">写真を選択</option></select>
+          <button id="run-ocr" class="button secondary">OCRを実行</button>
+        </div>
+        <div id="ocr-progress" class="ocr-progress" role="status" aria-live="polite" hidden>
+          <span id="ocr-progress-text"></span>
+          <progress id="ocr-progress-bar" max="100" value="0"></progress>
+          <span class="hint">進捗率は処理時間に基づく概算です。画像の解像度により時間がかかることがあります。</span>
+        </div>
+        <label class="field-label" for="ocr-content">OCR結果</label>
+        <textarea id="ocr-content" class="ocr-editor" spellcheck="false" readonly></textarea>
+        <p class="hint">ローカルOCRにはTesseract本体と <code>eng</code> / <code>jpn</code> 言語データが必要です。</p>
+      </div>
+      <div class="workflow-step">
+        <h3>3. OCR結果を保存済みCSVの列へマッピング</h3>
+        <p class="hint">CSV形式の見出しを認識できる場合に自動で列を対応付けます。通常のOCR文章など対応する見出しがない場合は、Copilotで画像とOCR結果を確認してください。</p>
+        <button id="map-ocr" class="button secondary">OCR結果をCSV列にマッピング</button>
+        <p id="mapping-status" class="status" role="status"></p>
+        <pre id="mapping-report" class="mapping-report" hidden></pre>
+      </div>
+      <div class="workflow-step">
+        <h3>4. Copilotで列対応を最適化し、OCRを修正</h3>
+        <p class="hint">プロンプトを表示し、VS Code Copilot Chatに渡してください。返されたCSVを下の欄へ貼り付けるか、必要に応じて直接修正できます。</p>
+        <button id="show-prompt" class="button secondary">Copilot用プロンプトを表示</button>
+        <details id="prompt-details" class="prompt-details" hidden>
+          <summary>今回の画像・OCR・マッピングを含むプロンプト</summary>
+          <p>VS Codeでワークスペースを開き、選択画像にアクセスできる状態で使用してください。</p>
+          <pre id="prompt-content"></pre>
+        </details>
+        <label class="field-label" for="corrected-content">マッピング・Copilot修正後のCSV（手動編集できます）</label>
+        <textarea id="corrected-content" class="csv-editor" spellcheck="false" aria-label="マッピングと修正後のCSV"></textarea>
+      </div>
+      <div class="workflow-step">
+        <h3>5. 修正結果を保存済みCSVへマージ</h3>
+        <p class="hint">Lesson・単語番号・英単語が一致する既存行は、修正結果の空欄でない項目だけ更新します。一致行がなければ新しい行を追加します。</p>
+        <button id="merge-save-csv" class="button primary">マージして保存</button>
+      </div>
+      <p id="csv-status" class="status" role="status"></p>
+    </section>
+
+    <section class="panel">
+      <div class="section-heading">
+        <div><p class="step">03 / ANKI</p><h2>Ankiパッケージを作成</h2></div>
+        <p><code>.apkg</code> は <code>Data/Anki</code> に保存されます。</p>
+      </div>
+      <div class="anki-layout">
+        <div class="preset-controls">
+          <label class="field-label" for="preset-select">保存済みプリセット</label>
+          <select id="preset-select"></select>
+          <label class="field-label" for="preset-name">プリセット名</label>
+          <input id="preset-name" type="text" value="標準">
+          <label class="field-label" for="deck-name">Ankiデッキ名</label>
+          <input id="deck-name" type="text" value="New Treasure Vocabulary">
+          <button id="save-preset" class="button secondary">設定を名前をつけて保存</button>
+        </div>
+        <div class="field-selectors">
+          <fieldset><legend>カード表</legend><div id="front-fields" class="checks"></div></fieldset>
+          <fieldset><legend>カード裏</legend><div id="back-fields" class="checks"></div></fieldset>
+          <fieldset><legend>裏面の追加項目</legend><div id="extra-fields" class="checks"></div></fieldset>
+        </div>
+      </div>
+      <div class="button-row">
+        <button id="create-anki" class="button primary">.apkgを作成</button>
+        <a id="anki-download" class="button secondary" hidden>作成したファイルをダウンロード</a>
+      </div>
+      <p id="anki-status" class="status" role="status"></p>
+    </section>
+  </main>
+  <footer>写真・CSV・プリセット・Ankiファイルは <code>Data/</code> に保存され、Git管理対象外です。</footer>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</body>
+</html>

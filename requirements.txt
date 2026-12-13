@@ -1,0 +1,5 @@
+Flask>=3.0,<4.0
+genanki>=0.13,<1.0
+Pillow>=10.0,<12.0
+opencv-python-headless>=4.8,<5.0
+pytesseract>=0.3.10,<1.0

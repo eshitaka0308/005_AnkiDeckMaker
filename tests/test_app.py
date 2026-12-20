@@ -1,4 +1,5 @@
 import csv
+import datetime
 import io
 import tempfile
 import unittest
@@ -228,6 +229,7 @@ class AppTests(unittest.TestCase):
             photo_path,
             "apple りんご",
             "apple noun",
+            None,
         )
 
     def test_gemini_reports_the_local_api_key_path_when_missing(self):
@@ -384,10 +386,179 @@ class AppTests(unittest.TestCase):
         self.assertIn("GeminiでCSVを作成".encode(), page.data)
         self.assertIn("GitHubへ登録・コミットしない".encode(), page.data)
         self.assertIn('id="csv-table"'.encode(), page.data)
+        self.assertIn('href="#photo-to-csv"'.encode(), page.data)
+        self.assertIn('href="#csv-to-anki"'.encode(), page.data)
+        self.assertIn("Anki Packageの編集".encode(), page.data)
+        self.assertIn("Anki Packageへの単語追加".encode(), page.data)
         self.assertNotIn("OCR結果を保存済みCSVの列へマッピング".encode(), page.data)
         prompt = self.client.get("/api/prompt")
         self.assertEqual(prompt.status_code, 200)
         self.assertIn("Data/Photo/", prompt.json["content"])
+        self.assertIn('id="ocr-photo-list"'.encode(), page.data)
+        self.assertNotIn("写真を選択して読み込む".encode(), page.data)
+        self.assertNotIn("01 / PHOTO".encode(), page.data)
+        self.assertIn("CSVを読み込む".encode(), page.data)
+        self.assertIn("絞り込みを実行".encode(), page.data)
+        self.assertIn('id="apkg-filter-table"'.encode(), page.data)
+
+    def test_csv_filter_endpoint_returns_table_rows(self):
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(app_module.CSV_FIELDS)
+        writer.writerow(["1", "2", "apple", "名詞", "りんご", "An apple.", "りんご。", "10"])
+        writer.writerow(["2", "3", "book", "名詞", "本", "A book.", "本。", "20"])
+        app_module.CSV_FILE.write_text(output.getvalue(), encoding="utf-8")
+        response = self.client.post(
+            "/api/csv/filter",
+            json={
+                "file": "vocabulary.csv",
+                "lesson_filter": "1",
+                "page_filter": "",
+                "word_filter": "2",
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(len(response.json["rows"]), 1)
+        self.assertEqual(response.json["rows"][0]["english_word"], "apple")
+
+    def test_numeric_filter_supports_fullwidth_whitespace_lists_and_ranges(self):
+        rows = [
+            {"lesson": "１", "page_number": "１０", "word_number": " 2 "},
+            {"lesson": "3", "page_number": "12", "word_number": "５"},
+            {"lesson": "5", "page_number": "20", "word_number": "10"},
+        ]
+        filtered = app_module.filter_vocabulary_rows(rows, "１,3-5", "10, 12-20", "2, 5,10")
+        self.assertEqual([row["lesson"] for row in filtered], ["１", "3", "5"])
+
+    def test_numeric_filter_matches_lesson_label_and_page_label(self):
+        rows = [
+            {"lesson": "Lesson 9", "page_number": "212", "word_number": "1038"},
+            {"lesson": "Lesson 10", "page_number": "213", "word_number": "1039"},
+        ]
+        lesson_9 = app_module.filter_vocabulary_rows(rows, "9", "", "")
+        self.assertEqual([row["lesson"] for row in lesson_9], ["Lesson 9"])
+        page_212 = app_module.filter_vocabulary_rows(rows, "", "212", "")
+        self.assertEqual([row["lesson"] for row in page_212], ["Lesson 9"])
+
+    def test_apkg_edit_keeps_original_name_and_creates_timestamp_backup(self):
+        preset = {
+            "name": "単語テスト",
+            "deck_name": "AAA",
+            "front_fields": ["meaning"],
+            "back_fields": ["english_word"],
+            "extra_fields": ["lesson"],
+        }
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(app_module.CSV_FIELDS)
+        writer.writerow(["1", "1", "hello", "名詞", "こんにちは", "Hello.", "こんにちは。", "10"])
+        apkg_path = self.data_dir / "Anki" / "deck.apkg"
+        app_module.build_apkg(app_module.read_vocabulary_csv(output.getvalue()), preset, apkg_path)
+        original_mtime = apkg_path.stat().st_mtime
+
+        saved = self.client.post(
+            "/api/apkg/save",
+            json={
+                "file": "deck.apkg",
+                "deck_renames": {},
+                "deck_deletes": [],
+                "note_updates": [],
+                "note_deletes": [],
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertTrue(apkg_path.is_file())
+        timestamp = datetime.datetime.fromtimestamp(original_mtime).strftime("%Y%m%d_%H%M")
+        backups = list((self.data_dir / "Anki").glob(f"deck_{timestamp}*.apkg"))
+        self.assertEqual(len(backups), 1)
+        listed = self.client.get("/api/apkg-files").json["files"]
+        self.assertIn("deck.apkg", listed)
+        self.assertNotIn(backups[0].name, listed)
+
+    def test_apkg_load_save_preserves_guid_and_supports_deck_changes(self):
+        preset = {
+            "name": "単語テスト",
+            "deck_name": "AAA::BBB",
+            "front_fields": ["meaning"],
+            "back_fields": ["english_word"],
+            "extra_fields": ["lesson"],
+        }
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(app_module.CSV_FIELDS)
+        writer.writerow(["1", "1", "hello", "名詞", "こんにちは", "Hello.", "こんにちは。", "10"])
+        app_module.CSV_FILE.write_text(output.getvalue(), encoding="utf-8")
+        apkg_path = self.data_dir / "Anki" / "test.apkg"
+        app_module.build_apkg(app_module.read_vocabulary_csv(output.getvalue()), preset, apkg_path)
+
+        loaded = self.client.post("/api/apkg/load", json={"file": "test.apkg"})
+        self.assertEqual(loaded.status_code, 200, loaded.json)
+        self.assertIn("AAA", loaded.json["deck_names"][0])
+        self.assertEqual(len(loaded.json["notes"]), 1)
+        guid = loaded.json["notes"][0]["guid"]
+
+        saved = self.client.post(
+            "/api/apkg/save",
+            json={
+                "file": "test.apkg",
+                "deck_renames": {"AAA::BBB": "AAA::CCC"},
+                "deck_deletes": [],
+                "note_updates": [{
+                    "guid": guid,
+                    "fields": {**loaded.json["notes"][0], "meaning": "挨拶"},
+                }],
+                "note_deletes": [],
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertIn("AAA::CCC", saved.json["deck_names"])
+        self.assertEqual(saved.json["notes"][0]["guid"], guid)
+        self.assertEqual(saved.json["notes"][0]["meaning"], "挨拶")
+
+    def test_apkg_add_uploads_csv_and_adds_filtered_notes_to_existing_package(self):
+        preset = {
+            "name": "単語テスト",
+            "deck_name": "Existing",
+            "front_fields": ["meaning"],
+            "back_fields": ["english_word"],
+            "extra_fields": ["lesson"],
+        }
+        apkg_path = self.data_dir / "Anki" / "existing.apkg"
+        app_module.build_apkg([], preset, apkg_path) if False else None
+        existing_rows = [{
+            "lesson": "1",
+            "word_number": "1",
+            "english_word": "hello",
+            "part_of_speech": "名詞",
+            "meaning": "こんにちは",
+            "english_example": "Hello.",
+            "japanese_translation": "こんにちは。",
+            "page_number": "10",
+        }]
+        app_module.build_apkg(existing_rows, preset, apkg_path)
+
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(app_module.CSV_FIELDS)
+        writer.writerow(["1", "2", "apple", "名詞", "りんご", "An apple.", "りんご。", "11"])
+        writer.writerow(["2", "3", "book", "名詞", "本", "A book.", "本。", "20"])
+        csv_path = self.data_dir / "CSV" / "add.csv"
+        csv_path.write_text(output.getvalue(), encoding="utf-8")
+
+        response = self.client.post(
+            "/api/apkg/add",
+            json={
+                "file": "existing.apkg",
+                "csv_file": "add.csv",
+                "preset": preset,
+                "destination_deck_name": "Existing",
+                "lesson_filter": "1",
+                "page_filter": "",
+                "word_filter": "2",
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(len(response.json["notes"]), 2)
 
     def test_preset_is_saved_and_package_created(self):
         preset = {

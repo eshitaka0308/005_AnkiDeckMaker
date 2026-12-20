@@ -1,12 +1,18 @@
 import csv
+from datetime import datetime
 import html
 import hashlib
 import io
 import json
 import os
+import re
+import shutil
+import sqlite3
 import tempfile
 import time
+import unicodedata
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -444,17 +450,26 @@ def map_ocr_to_vocabulary_csv(content: str) -> tuple[str, dict[str, Any]]:
 
 
 def generate_gemini_csv(
-    api_key: str, photo_path: Path, ocr_text: str, alternate_ocr_text: str
+    api_key: str,
+    photo_path: Path,
+    ocr_text: str,
+    alternate_ocr_text: str,
+    additional_photo_paths: list[Path] | None = None,
 ) -> str:
     from google import genai
     from google.genai import errors, types
     from PIL import Image, UnidentifiedImageError
 
-    try:
-        with Image.open(photo_path) as image:
-            pages = preprocess_ocr_images(image)
-    except UnidentifiedImageError as error:
-        raise ValueError(f"画像ファイルを開けません: {error}") from error
+    photo_paths = [photo_path, *(additional_photo_paths or [])]
+    pages = []
+    for current_photo_path in photo_paths:
+        try:
+            with Image.open(current_photo_path) as image:
+                pages.extend(preprocess_ocr_images(image))
+        except UnidentifiedImageError as error:
+            raise ValueError(
+                f"画像ファイルを開けません: {current_photo_path.name}: {error}"
+            ) from error
 
     prompt = (
         "写真に写っている単語帳の語彙を、画像を最優先にして読み取ってください。"
@@ -589,6 +604,535 @@ def build_apkg(rows: list[dict[str, str]], preset: dict[str, Any], output: Path)
     genanki.Package(deck).write_to_file(str(output))
 
 
+def read_apkg_decks(apkg_path: Path) -> dict[str, Any]:
+    if not apkg_path.is_file():
+        raise ValueError("指定されたAPKGファイルが見つかりません。")
+    if apkg_path.suffix.lower() != ".apkg":
+        raise ValueError("Ankiデッキは .apkg ファイルを指定してください。")
+
+    temporary_directory = tempfile.TemporaryDirectory()
+    try:
+        with zipfile.ZipFile(apkg_path) as archive:
+            database_name = "collection.anki21"
+            if database_name not in archive.namelist():
+                database_name = "collection.anki2"
+            if database_name not in archive.namelist():
+                raise ValueError("APKG内にAnkiコレクションデータがありません。")
+            database_path = Path(temporary_directory.name) / database_name
+            database_path.write_bytes(archive.read(database_name))
+
+        connection = sqlite3.connect(database_path)
+        try:
+            row = connection.execute("SELECT decks FROM col").fetchone()
+        finally:
+            connection.close()
+        if not row or not row[0]:
+            raise ValueError("APKGからデッキ情報を読み取れませんでした。")
+        deck_map = json.loads(row[0])
+    except zipfile.BadZipFile as error:
+        raise ValueError("有効なAPKGファイルではありません。") from error
+    except json.JSONDecodeError as error:
+        raise ValueError("APKG内のデッキ情報が壊れています。") from error
+    except sqlite3.Error as error:
+        raise ValueError(f"APKGのデータベースを読み込めませんでした: {error}") from error
+    finally:
+        temporary_directory.cleanup()
+
+    deck_names = sorted(
+        {
+            str(deck["name"]).strip()
+            for deck in deck_map.values()
+            if isinstance(deck, dict) and str(deck.get("name", "")).strip()
+        },
+        key=lambda name: (name.casefold(), name),
+    )
+    tree: dict[str, Any] = {}
+    for deck_name in deck_names:
+        parts = deck_name.split("::")
+        node = tree
+        for part in parts:
+            node = node.setdefault(part, {})
+    return {"file": apkg_path.name, "deck_names": deck_names, "tree": tree}
+
+
+def read_apkg_data(apkg_path: Path) -> dict[str, Any]:
+    metadata = read_apkg_decks(apkg_path)
+    temporary_directory = tempfile.TemporaryDirectory()
+    try:
+        with zipfile.ZipFile(apkg_path) as archive:
+            database_name = "collection.anki21"
+            if database_name not in archive.namelist():
+                database_name = "collection.anki2"
+            if database_name not in archive.namelist():
+                raise ValueError("APKG内にAnkiコレクションデータがありません。")
+            database_path = Path(temporary_directory.name) / database_name
+            database_path.write_bytes(archive.read(database_name))
+
+        connection = sqlite3.connect(database_path)
+        connection.row_factory = sqlite3.Row
+        try:
+            col_row = connection.execute("SELECT decks, models FROM col").fetchone()
+            deck_map = json.loads(col_row["decks"]) if col_row else {}
+            model_map = json.loads(col_row["models"]) if col_row else {}
+            deck_names_by_id = {
+                str(deck_id): str(deck.get("name", "")).strip()
+                for deck_id, deck in deck_map.items()
+                if isinstance(deck, dict)
+            }
+
+            model_fields: dict[str, list[str]] = {}
+            for model_id, model in model_map.items():
+                if isinstance(model, dict):
+                    model_fields[str(model_id)] = [
+                        str(field.get("name", "")).strip()
+                        for field in model.get("flds", [])
+                        if isinstance(field, dict)
+                    ]
+
+            note_rows = connection.execute(
+                "SELECT n.id, n.guid, n.mid, n.flds, c.did "
+                "FROM notes n LEFT JOIN cards c ON c.nid = n.id "
+                "GROUP BY n.id"
+            ).fetchall()
+            notes = []
+            for note_row in note_rows:
+                values = str(note_row["flds"]).split("\x1f")
+                fields = model_fields.get(str(note_row["mid"]), [])
+                note = {
+                    "id": note_row["id"],
+                    "guid": note_row["guid"],
+                    "deck_name": deck_names_by_id.get(str(note_row["did"]), ""),
+                }
+                for index, field_name in enumerate(fields):
+                    note[field_name] = values[index] if index < len(values) else ""
+                for csv_field in CSV_FIELDS:
+                    note.setdefault(csv_field, "")
+                notes.append(note)
+        finally:
+            connection.close()
+    except (zipfile.BadZipFile, sqlite3.Error, json.JSONDecodeError) as error:
+        raise ValueError(f"APKGを読み込めませんでした: {error}") from error
+    finally:
+        temporary_directory.cleanup()
+
+    metadata["notes"] = notes
+    return metadata
+
+
+def parse_numeric_filter(expression: str) -> set[int] | None:
+    if not isinstance(expression, str):
+        raise ValueError("数字絞り込み指定が正しくありません。")
+    normalized = unicodedata.normalize("NFKC", expression)
+    normalized = "".join(normalized.split())
+    if not normalized:
+        return None
+    values: set[int] = set()
+    for item in normalized.split(","):
+        if not item:
+            raise ValueError("数字絞り込み指定に空の項目があります。")
+        if "-" in item:
+            parts = item.split("-")
+            if len(parts) != 2 or not all(part.isdigit() for part in parts):
+                raise ValueError(f"数字範囲の指定が正しくありません: {item}")
+            start, end = (int(part) for part in parts)
+            if start > end:
+                raise ValueError(f"数字範囲の開始値が終了値より大きいです: {item}")
+            values.update(range(start, end + 1))
+        elif item.isdigit():
+            values.add(int(item))
+        else:
+            raise ValueError(f"数字の指定が正しくありません: {item}")
+    return values
+
+
+def numeric_csv_value(value: str) -> int | None:
+    normalized = unicodedata.normalize("NFKC", str(value or "")).strip()
+    normalized = "".join(normalized.split())
+    if normalized.isdigit():
+        return int(normalized)
+    trailing_number = re.search(r"(\d+)\s*$", normalized)
+    if trailing_number:
+        return int(trailing_number.group(1))
+    return None
+
+
+def filter_vocabulary_rows(
+    rows: list[dict[str, str]],
+    lesson_expression: str,
+    page_expression: str,
+    word_expression: str,
+) -> list[dict[str, str]]:
+    lesson_values = parse_numeric_filter(lesson_expression)
+    page_values = parse_numeric_filter(page_expression)
+    word_values = parse_numeric_filter(word_expression)
+    if all(values is None for values in (lesson_values, page_values, word_values)):
+        return rows
+    return [
+        row
+        for row in rows
+        if (
+            lesson_values is None
+            or numeric_csv_value(row["lesson"]) in lesson_values
+        )
+        and (
+            page_values is None
+            or numeric_csv_value(row["page_number"]) in page_values
+        )
+        and (
+            word_values is None
+            or numeric_csv_value(row["word_number"]) in word_values
+        )
+    ]
+
+
+def save_apkg_data(
+    apkg_path: Path,
+    deck_renames: dict[str, str],
+    deck_deletes: list[str],
+    note_updates: list[dict[str, Any]],
+    note_deletes: list[str],
+) -> dict[str, Any]:
+    if not apkg_path.is_file():
+        raise ValueError("指定されたAPKGファイルが見つかりません。")
+
+    original_timestamp = datetime.fromtimestamp(
+        apkg_path.stat().st_mtime
+    ).strftime("%Y%m%d_%H%M")
+    backup_name = f"{apkg_path.stem}_{original_timestamp}.apkg"
+    backup_path = apkg_path.with_name(backup_name)
+    counter = 1
+    while backup_path.exists():
+        backup_name = f"{apkg_path.stem}_{original_timestamp}_{counter}.apkg"
+        backup_path = apkg_path.with_name(backup_name)
+        counter += 1
+    shutil.copy2(apkg_path, backup_path)
+
+    base_directory = tempfile.TemporaryDirectory()
+    working_directory = Path(base_directory.name)
+    try:
+        with zipfile.ZipFile(apkg_path, "r") as archive:
+            archive.extractall(working_directory)
+            database_name = "collection.anki21"
+            if not (working_directory / database_name).is_file():
+                database_name = "collection.anki2"
+            if not (working_directory / database_name).is_file():
+                raise ValueError("APKG内にAnkiコレクションデータがありません。")
+
+        database_path = working_directory / database_name
+        connection = sqlite3.connect(database_path)
+        connection.row_factory = sqlite3.Row
+        try:
+            col_row = connection.execute("SELECT decks, models FROM col").fetchone()
+            deck_map = json.loads(col_row["decks"]) if col_row else {}
+            model_map = json.loads(col_row["models"]) if col_row else {}
+
+            deleted_names = set()
+            for old_name in deck_deletes:
+                deleted_names.update(
+                    name for name in {
+                        str(deck.get("name", "")).strip()
+                        for deck in deck_map.values()
+                        if isinstance(deck, dict)
+                    }
+                    if name == old_name or name.startswith(old_name + "::")
+                )
+            deck_ids_to_remove = [
+                deck_id
+                for deck_id, deck in deck_map.items()
+                if isinstance(deck, dict)
+                and str(deck.get("name", "")).strip() in deleted_names
+            ]
+
+            for deck_id, deck in deck_map.items():
+                if not isinstance(deck, dict):
+                    continue
+                old_name = str(deck.get("name", "")).strip()
+                if old_name in deck_renames:
+                    deck["name"] = deck_renames[old_name]
+                else:
+                    for old_prefix, new_prefix in deck_renames.items():
+                        if old_name.startswith(old_prefix + "::"):
+                            deck["name"] = new_prefix + old_name[len(old_prefix):]
+                            break
+            for deck_id in deck_ids_to_remove:
+                deck_map.pop(deck_id, None)
+
+            # Capture IDs from the original deck map before deletions for card cleanup.
+            original_deck_ids = {
+                str(deck_id)
+                for deck_id, deck in json.loads(col_row["decks"]).items()
+                if isinstance(deck, dict)
+                and (
+                    str(deck.get("name", "")).strip() in deleted_names
+                )
+            }
+            for deck_id in original_deck_ids:
+                connection.execute("DELETE FROM cards WHERE did = ?", (int(deck_id),))
+            connection.execute(
+                "UPDATE col SET decks = ?",
+                (json.dumps(deck_map, ensure_ascii=False, separators=(",", ":")),),
+            )
+
+            model_fields_by_id = {
+                str(model_id): [
+                    str(field.get("name", "")).strip()
+                    for field in model.get("flds", [])
+                    if isinstance(field, dict)
+                ]
+                for model_id, model in model_map.items()
+                if isinstance(model, dict)
+            }
+
+            for update in note_updates:
+                guid = update.get("guid")
+                fields = update.get("fields")
+                if not isinstance(guid, str) or not isinstance(fields, dict):
+                    continue
+                note_row = connection.execute(
+                    "SELECT mid, flds FROM notes WHERE guid = ?", (guid,)
+                ).fetchone()
+                if not note_row:
+                    continue
+                field_names = model_fields_by_id.get(str(note_row["mid"]), [])
+                existing_values = str(note_row["flds"]).split("\x1f")
+                values = list(existing_values)
+                for index, field_name in enumerate(field_names):
+                    if field_name in fields:
+                        value = fields[field_name]
+                        if not isinstance(value, str):
+                            continue
+                        while len(values) <= index:
+                            values.append("")
+                        values[index] = value
+                joined_fields = "\x1f".join(values)
+                sort_field = values[0] if values else ""
+                csum = hashlib.sha1(sort_field.encode("utf-8")).hexdigest()[:8]
+                connection.execute(
+                    "UPDATE notes SET flds = ?, sfld = ?, csum = ?, mod = ? WHERE guid = ?",
+                    (
+                        joined_fields,
+                        sort_field,
+                        int(csum, 16),
+                        int(time.time()),
+                        guid,
+                    ),
+                )
+
+            for guid in note_deletes:
+                if not isinstance(guid, str):
+                    continue
+                note_id_row = connection.execute(
+                    "SELECT id FROM notes WHERE guid = ?", (guid,)
+                ).fetchone()
+                if note_id_row:
+                    connection.execute("DELETE FROM cards WHERE nid = ?", (note_id_row["id"],))
+                    connection.execute("DELETE FROM notes WHERE id = ?", (note_id_row["id"],))
+
+            orphan_note_ids = connection.execute(
+                "SELECT n.id FROM notes n LEFT JOIN cards c ON c.nid = n.id "
+                "WHERE c.id IS NULL"
+            ).fetchall()
+            for orphan in orphan_note_ids:
+                connection.execute("DELETE FROM notes WHERE id = ?", (orphan["id"],))
+
+            connection.commit()
+        finally:
+            connection.close()
+
+        temporary_output = apkg_path.with_name(apkg_path.name + ".tmp")
+        with zipfile.ZipFile(temporary_output, "w", zipfile.ZIP_DEFLATED) as archive:
+            for source_path in sorted(working_directory.rglob("*")):
+                if source_path.is_file():
+                    archive.write(source_path, source_path.relative_to(working_directory).as_posix())
+        os.replace(temporary_output, apkg_path)
+    finally:
+        base_directory.cleanup()
+    return read_apkg_data(apkg_path)
+
+
+def add_vocabulary_to_apkg(
+    apkg_path: Path,
+    preset: dict[str, Any],
+    rows: list[dict[str, str]],
+) -> dict[str, Any]:
+    if not apkg_path.is_file():
+        raise ValueError("追加先のAPKGが見つかりません。")
+    if not rows:
+        raise ValueError("追加できる語彙行がありません。")
+
+    base_directory = tempfile.TemporaryDirectory()
+    work = Path(base_directory.name)
+    target_work = work / "target"
+    temp_work = work / "incoming"
+    target_work.mkdir()
+    temp_work.mkdir()
+
+    try:
+        with zipfile.ZipFile(apkg_path, "r") as target_archive:
+            target_archive.extractall(target_work)
+        target_db_name = "collection.anki21"
+        if not (target_work / target_db_name).is_file():
+            target_db_name = "collection.anki2"
+        if not (target_work / target_db_name).is_file():
+            raise ValueError("追加先APKG内にAnkiコレクションデータがありません。")
+
+        incoming_apkg = work / "incoming.apkg"
+        build_apkg(rows, preset, incoming_apkg)
+        with zipfile.ZipFile(incoming_apkg, "r") as incoming_archive:
+            incoming_archive.extractall(temp_work)
+        incoming_db_name = "collection.anki21"
+        if not (temp_work / incoming_db_name).is_file():
+            incoming_db_name = "collection.anki2"
+        if not (temp_work / incoming_db_name).is_file():
+            raise ValueError("追加用APKGを作成できませんでした。")
+
+        target_db = target_work / target_db_name
+        incoming_db = temp_work / incoming_db_name
+        target_connection = sqlite3.connect(target_db)
+        incoming_connection = sqlite3.connect(incoming_db)
+        target_connection.row_factory = sqlite3.Row
+        incoming_connection.row_factory = sqlite3.Row
+
+        try:
+            target_col = target_connection.execute("SELECT decks, models FROM col").fetchone()
+            incoming_col = incoming_connection.execute("SELECT decks, models FROM col").fetchone()
+            if not target_col or not incoming_col:
+                raise ValueError("APKGのコレクション情報を読み込めませんでした。")
+
+            target_decks = json.loads(target_col["decks"])
+            target_models = json.loads(target_col["models"])
+            incoming_decks = json.loads(incoming_col["decks"])
+            incoming_models = json.loads(incoming_col["models"])
+
+            deck_name = preset["deck_name"]
+            existing_deck_id = next(
+                (
+                    int(deck_id)
+                    for deck_id, deck in target_decks.items()
+                    if isinstance(deck, dict) and str(deck.get("name", "")).strip() == deck_name
+                ),
+                None,
+            )
+            incoming_deck_id = next(iter(incoming_decks), None)
+            target_deck_id = existing_deck_id
+            if target_deck_id is None:
+                target_deck_id = int(incoming_deck_id) if incoming_deck_id is not None else int(
+                    hashlib.sha256(deck_name.encode("utf-8")).hexdigest()[:8], 16
+                )
+                target_deck = next(iter(incoming_decks.values()), None)
+                if not isinstance(target_deck, dict):
+                    target_deck = {"name": deck_name}
+                target_deck = target_deck.copy()
+                target_deck["name"] = deck_name
+                target_decks[str(target_deck_id)] = target_deck
+
+            for model_id, model in incoming_models.items():
+                target_models[str(model_id)] = model
+
+            target_connection.execute(
+                "UPDATE col SET decks = ?, models = ?",
+                (
+                    json.dumps(target_decks, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(target_models, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+
+            def table_columns(connection: sqlite3.Connection, table_name: str) -> list[str]:
+                return [
+                    str(column["name"])
+                    for column in connection.execute(f"PRAGMA table_info({table_name})").fetchall()
+                ]
+
+            target_note_columns = table_columns(target_connection, "notes")
+            incoming_note_columns = table_columns(incoming_connection, "notes")
+            target_card_columns = table_columns(target_connection, "cards")
+            incoming_card_columns = table_columns(incoming_connection, "cards")
+
+            target_note_ids = target_connection.execute("SELECT COALESCE(MAX(id), 0) FROM notes").fetchone()[0]
+            next_note_id = int(target_note_ids) + 1
+            target_card_ids = target_connection.execute("SELECT COALESCE(MAX(id), 0) FROM cards").fetchone()[0]
+            next_card_id = int(target_card_ids) + 1
+
+            existing_guids = {
+                str(row[0])
+                for row in target_connection.execute("SELECT guid FROM notes").fetchall()
+            }
+            note_id_map: dict[int, int] = {}
+
+            incoming_notes = incoming_connection.execute("SELECT * FROM notes").fetchall()
+            for incoming_note in incoming_notes:
+                guid = str(incoming_note["guid"])
+                if guid in existing_guids:
+                    continue
+                old_note_id = int(incoming_note["id"])
+                new_note_id = next_note_id
+                next_note_id += 1
+                note_id_map[old_note_id] = new_note_id
+
+                values = []
+                columns = []
+                for column in incoming_note_columns:
+                    if column not in target_note_columns:
+                        continue
+                    columns.append(column)
+                    value = incoming_note[column]
+                    if column == "id":
+                        value = new_note_id
+                    values.append(value)
+                placeholders = ",".join("?" for _ in columns)
+                target_connection.execute(
+                    f"INSERT INTO notes ({','.join(columns)}) VALUES ({placeholders})",
+                    values,
+                )
+
+            incoming_cards = incoming_connection.execute("SELECT * FROM cards").fetchall()
+            for incoming_card in incoming_cards:
+                old_note_id = int(incoming_card["nid"])
+                new_note_id = note_id_map.get(old_note_id)
+                if new_note_id is None:
+                    continue
+                values = []
+                columns = []
+                for column in incoming_card_columns:
+                    if column not in target_card_columns:
+                        continue
+                    columns.append(column)
+                    value = incoming_card[column]
+                    if column == "id":
+                        value = next_card_id
+                    elif column == "nid":
+                        value = new_note_id
+                    elif column == "did":
+                        value = target_deck_id
+                    elif column == "odid":
+                        value = 0
+                    values.append(value)
+                next_card_id += 1
+                placeholders = ",".join("?" for _ in columns)
+                target_connection.execute(
+                    f"INSERT INTO cards ({','.join(columns)}) VALUES ({placeholders})",
+                    values,
+                )
+
+            target_connection.commit()
+        finally:
+            incoming_connection.close()
+            target_connection.close()
+
+        temporary_output = apkg_path.with_name(apkg_path.name + ".tmp")
+        with zipfile.ZipFile(temporary_output, "w", zipfile.ZIP_DEFLATED) as target_archive:
+            for source_path in sorted(target_work.rglob("*")):
+                if source_path.is_file():
+                    target_archive.write(
+                        source_path,
+                        source_path.relative_to(target_work).as_posix(),
+                    )
+        os.replace(temporary_output, apkg_path)
+    finally:
+        base_directory.cleanup()
+    return read_apkg_data(apkg_path)
+
+
 def create_app() -> Flask:
     ensure_data_directories()
     app = Flask(__name__)
@@ -635,6 +1179,148 @@ def create_app() -> Flask:
         filename = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}{extension}"
         uploaded.save(PHOTO_DIR / filename)
         return jsonify(name=filename, url=f"/photos/{filename}"), 201
+
+    @app.get("/api/apkg-files")
+    def list_apkg_files():
+        files = sorted(
+            path.name
+            for path in ANKI_DIR.glob("*.apkg")
+            if path.is_file()
+            and not re.search(r"_\d{8}_\d{4}(?:_\d+)?\.apkg$", path.name, re.I)
+        )
+        return jsonify(files=files)
+
+    @app.post("/api/apkg")
+    def upload_apkg():
+        uploaded = request.files.get("apkg")
+        if uploaded is None or not uploaded.filename:
+            return jsonify(error="読み込むAPKGファイルを選択してください。"), 400
+        safe_name = secure_filename(uploaded.filename)
+        if not safe_name.lower().endswith(".apkg"):
+            return jsonify(error="Ankiデッキは .apkg ファイルを指定してください。"), 400
+        filename = f"{time.strftime('%Y%m%d-%H%M%S')}-{safe_name}"
+        uploaded.save(ANKI_DIR / filename)
+        try:
+            result = read_apkg_data(ANKI_DIR / filename)
+        except (ValueError, OSError) as error:
+            (ANKI_DIR / filename).unlink(missing_ok=True)
+            return jsonify(error=str(error)), 400
+        return jsonify(**result)
+
+    @app.post("/api/apkg/load")
+    def load_apkg():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="APKGファイル名をJSONオブジェクトで送信してください。"), 400
+        filename = payload.get("file")
+        if not isinstance(filename, str) or Path(filename).name != filename:
+            return jsonify(error="APKGファイル名が正しくありません。"), 400
+        try:
+            result = read_apkg_data(ANKI_DIR / filename)
+        except (ValueError, OSError) as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(**result)
+
+    @app.post("/api/csv/filter")
+    def filter_csv_rows():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="CSV絞り込み内容をJSONオブジェクトで送信してください。"), 400
+        try:
+            csv_path = csv_path_for(payload.get("file"))
+            rows = read_vocabulary_csv(csv_path.read_text(encoding="utf-8-sig"))
+            filtered_rows = filter_vocabulary_rows(
+                rows,
+                payload.get("lesson_filter", ""),
+                payload.get("page_filter", ""),
+                payload.get("word_filter", ""),
+            )
+        except (OSError, ValueError, UnicodeDecodeError) as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(file=csv_path.name, rows=filtered_rows, fields=CSV_FIELDS)
+
+    @app.post("/api/csv/upload")
+    def upload_csv():
+        uploaded = request.files.get("csv")
+        if uploaded is None or not uploaded.filename:
+            return jsonify(error="追加に使うCSVを選択してください。"), 400
+        safe_name = secure_filename(uploaded.filename)
+        if not safe_name.lower().endswith(".csv"):
+            return jsonify(error="CSVファイルを指定してください。"), 400
+        filename = f"{time.strftime('%Y%m%d-%H%M%S')}-{safe_name}"
+        uploaded.save(CSV_DIR / filename)
+        try:
+            content = (CSV_DIR / filename).read_text(encoding="utf-8-sig")
+            rows = read_vocabulary_csv(content)
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            (CSV_DIR / filename).unlink(missing_ok=True)
+            return jsonify(error=f"CSVを読み込めません: {error}"), 400
+        return jsonify(file=filename, content=content, rows=rows)
+
+    @app.post("/api/apkg/save")
+    def save_apkg():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="APKG変更内容をJSONオブジェクトで送信してください。"), 400
+        filename = payload.get("file")
+        if not isinstance(filename, str) or Path(filename).name != filename:
+            return jsonify(error="APKGファイル名が正しくありません。"), 400
+        deck_renames = payload.get("deck_renames", {})
+        deck_deletes = payload.get("deck_deletes", [])
+        note_updates = payload.get("note_updates", [])
+        note_deletes = payload.get("note_deletes", [])
+        if not isinstance(deck_renames, dict) or not isinstance(deck_deletes, list):
+            return jsonify(error="デッキ変更内容の形式が正しくありません。"), 400
+        if not isinstance(note_updates, list) or not isinstance(note_deletes, list):
+            return jsonify(error="ノート変更内容の形式が正しくありません。"), 400
+        try:
+            result = save_apkg_data(
+                ANKI_DIR / filename,
+                deck_renames,
+                deck_deletes,
+                note_updates,
+                note_deletes,
+            )
+        except (ValueError, OSError, zipfile.BadZipFile) as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(**result)
+
+    @app.post("/api/apkg/add")
+    def add_to_apkg():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="APKG追加内容をJSONオブジェクトで送信してください。"), 400
+        filename = payload.get("file")
+        csv_filename = payload.get("csv_file")
+        if not isinstance(filename, str) or Path(filename).name != filename:
+            return jsonify(error="APKGファイル名が正しくありません。"), 400
+        if not isinstance(csv_filename, str) or Path(csv_filename).name != csv_filename:
+            return jsonify(error="CSVファイル名が正しくありません。"), 400
+        try:
+            preset = validate_preset(payload.get("preset"))
+            destination_deck_name = payload.get("destination_deck_name")
+            destination_subdeck_name = payload.get("destination_subdeck_name", "")
+            if not isinstance(destination_deck_name, str) or not destination_deck_name.strip():
+                raise ValueError("追加先のデッキ名・階層を入力してください。")
+            deck_name = destination_deck_name.strip().strip("::")
+            if isinstance(destination_subdeck_name, str) and destination_subdeck_name.strip():
+                deck_name = f"{deck_name}::{destination_subdeck_name.strip().strip('::')}"
+            preset["deck_name"] = deck_name
+
+            csv_path = csv_path_for(csv_filename)
+            rows = read_vocabulary_csv(csv_path.read_text(encoding="utf-8-sig"))
+            rows = filter_vocabulary_rows(
+                rows,
+                payload.get("lesson_filter", ""),
+                payload.get("page_filter", ""),
+                payload.get("word_filter", ""),
+            )
+            if not rows:
+                raise ValueError("指定した絞り込み条件に一致するCSV行がありません。")
+            result = add_vocabulary_to_apkg(ANKI_DIR / filename, preset, rows)
+            return jsonify(**result)
+        except (FileNotFoundError, ValueError, OSError, zipfile.BadZipFile) as error:
+            return jsonify(error=str(error)), 400
 
     @app.get("/photos/<path:filename>")
     def photo_file(filename: str):
@@ -698,7 +1384,11 @@ def create_app() -> Flask:
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return jsonify(error="Geminiへの依頼内容をJSONオブジェクトで送信してください。"), 400
-        photo_name = payload.get("photo")
+        photo_names = payload.get("photos")
+        if photo_names is None:
+            photo_names = [payload.get("photo")] if payload.get("photo") else []
+        if not isinstance(photo_names, list) or not photo_names:
+            return jsonify(error="Geminiに渡す写真を選択してください。"), 400
         ocr_text = payload.get("ocr_text")
         alternate_ocr_text = payload.get("alternate_ocr_text", "")
         try:
@@ -707,13 +1397,16 @@ def create_app() -> Flask:
             return jsonify(error=str(error)), 400
         if not target.is_file():
             return jsonify(error=f"先に保存済みCSVを読み込んでください: {target.name}"), 404
-        if (
-            not isinstance(photo_name, str)
-            or Path(photo_name).name != photo_name
-            or Path(photo_name).suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS
-            or not (PHOTO_DIR / photo_name).is_file()
-        ):
-            return jsonify(error="指定された写真が見つかりません。"), 400
+        photo_paths = []
+        for photo_name in photo_names:
+            if (
+                not isinstance(photo_name, str)
+                or Path(photo_name).name != photo_name
+                or Path(photo_name).suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS
+                or not (PHOTO_DIR / photo_name).is_file()
+            ):
+                return jsonify(error=f"指定された写真が見つかりません: {photo_name}"), 400
+            photo_paths.append(PHOTO_DIR / photo_name)
         if not isinstance(ocr_text, str) or not ocr_text.strip() or len(ocr_text) > 100_000:
             return jsonify(error="OCR結果がありません、またはサイズ上限を超えています。"), 400
         if not isinstance(alternate_ocr_text, str) or len(alternate_ocr_text) > 100_000:
@@ -742,9 +1435,10 @@ def create_app() -> Flask:
         try:
             generated_content = generate_gemini_csv(
                 api_key,
-                PHOTO_DIR / photo_name,
+                photo_paths[0],
                 ocr_text,
                 alternate_ocr_text,
+                photo_paths[1:] or None,
             )
             rows = read_vocabulary_csv(remove_csv_code_fence(generated_content))
             if not rows:
@@ -967,8 +1661,26 @@ def create_app() -> Flask:
             return jsonify(error="Anki設定をJSONオブジェクトで送信してください。"), 400
         try:
             preset = validate_preset(payload.get("preset"))
+            destination_deck_name = payload.get("destination_deck_name")
+            destination_subdeck_name = payload.get("destination_subdeck_name", "")
+            if destination_deck_name is not None:
+                if not isinstance(destination_deck_name, str) or not destination_deck_name.strip():
+                    raise ValueError("追加先のデッキ名を入力するか、既存デッキを選択してください。")
+                deck_name = destination_deck_name.strip().strip("::")
+                if isinstance(destination_subdeck_name, str) and destination_subdeck_name.strip():
+                    subdeck = destination_subdeck_name.strip().strip("::")
+                    deck_name = f"{deck_name}::{subdeck}"
+                preset["deck_name"] = deck_name
             csv_path = csv_path_for(payload.get("csv_file"))
             rows = read_vocabulary_csv(csv_path.read_text(encoding="utf-8-sig"))
+            rows = filter_vocabulary_rows(
+                rows,
+                payload.get("lesson_filter", ""),
+                payload.get("page_filter", ""),
+                payload.get("word_filter", ""),
+            )
+            if not rows:
+                raise ValueError("指定した絞り込み条件に一致するCSV行がありません。")
             timestamp = time.strftime("%Y%m%d-%H%M%S")
             safe_name = secure_filename(preset["name"]) or "anki-deck"
             output = ANKI_DIR / f"{safe_name}-{timestamp}.apkg"

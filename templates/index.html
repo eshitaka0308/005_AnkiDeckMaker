@@ -11,49 +11,17 @@
     <div>
       <p class="eyebrow">LOCAL WORKSPACE TOOL</p>
       <h1>Anki Deck Maker</h1>
-      <p>撮影・語彙データの整理・Ankiデッキ作成をローカルで行います。</p>
+      <p>写真・CSV・Ankiデッキをローカルで整理します。</p>
     </div>
     <span class="local-badge">このPC内で処理</span>
   </header>
+  <nav class="page-nav" aria-label="ページ内ナビゲーション">
+    <a href="#photo-to-csv">Photo to CSV</a>
+    <a href="#csv-to-anki">CSV to Anki</a>
+  </nav>
 
   <main>
-    <section class="panel" id="photo-section">
-      <div class="section-heading">
-        <div><p class="step">01 / PHOTO</p><h2>写真を撮影・保存</h2></div>
-        <p>写真は <code>Data/Photo</code> に保存されます。</p>
-      </div>
-      <div class="camera-layout">
-        <div>
-          <div class="camera-options">
-            <label for="camera-resolution">撮影解像度</label>
-            <select id="camera-resolution">
-              <option value="640x480">640 × 480（VGA）</option>
-              <option value="1280x720">1280 × 720（HD）</option>
-              <option value="1920x1080" selected>1920 × 1080（Full HD・推奨）</option>
-              <option value="auto">カメラ標準</option>
-            </select>
-            <span class="hint">カメラの対応状況により、実際の解像度は選択値と異なる場合があります。</span>
-          </div>
-          <video id="camera" autoplay playsinline muted></video>
-          <canvas id="capture-canvas" hidden></canvas>
-          <div class="button-row">
-            <button id="start-camera" class="button secondary">カメラを起動</button>
-            <button id="take-photo" class="button primary" disabled>撮影して保存</button>
-            <button id="stop-camera" class="button secondary" disabled>停止</button>
-          </div>
-          <label class="upload-label">
-            または画像を選択
-            <input id="photo-upload" type="file" accept="image/jpeg,image/png,image/webp" multiple>
-          </label>
-        </div>
-        <div class="photo-side">
-          <div class="section-heading compact"><h3>保存済みの写真</h3><button id="refresh-photos" class="text-button">更新</button></div>
-          <div id="photo-list" class="photo-list"></div>
-        </div>
-      </div>
-      <p id="photo-status" class="status" role="status"></p>
-    </section>
-
+    <div id="photo-to-csv">
     <section class="panel">
       <div class="section-heading">
         <div><p class="step">02 / CSV</p><h2>単語を読み取り、CSVを作成</h2></div>
@@ -81,7 +49,7 @@
         <h3>2. 写真を選択してローカルOCRを実行</h3>
         <div class="ocr-row">
           <label for="ocr-photo">OCRする写真</label>
-          <select id="ocr-photo"><option value="">写真を選択</option></select>
+          <div id="ocr-photo-list" class="ocr-photo-list"></div>
           <button id="run-ocr" class="button secondary">OCRを実行</button>
         </div>
         <div id="ocr-progress" class="ocr-progress" role="status" aria-live="polite" hidden>
@@ -93,7 +61,7 @@
         <textarea id="ocr-content" class="ocr-editor" spellcheck="false" readonly></textarea>
         <label class="field-label" for="ocr-alternate-content">補助OCR結果（別レイアウト）</label>
         <textarea id="ocr-alternate-content" class="ocr-editor" spellcheck="false" readonly></textarea>
-        <p class="hint">主OCRと補助OCRは異なるレイアウトで認識します。番号・品詞などの読み落としを補う候補として画像と照合してください。Tesseract本体と <code>eng</code> / <code>jpn</code> 言語データが必要です。</p>
+        <p class="hint">複数の写真を選択すると、選択順にOCRして合成します。主OCRと補助OCRは異なるレイアウトで認識します。番号・品詞などの読み落としを補う候補として画像と照合してください。Tesseract本体と <code>eng</code> / <code>jpn</code> 言語データが必要です。</p>
       </div>
       <div class="workflow-step">
         <h3>3. Geminiで画像とOCRを照合しCSVを作成</h3>
@@ -115,33 +83,122 @@
       </div>
       <p id="csv-status" class="status" role="status"></p>
     </section>
+    </div>
 
-    <section class="panel">
+    <section class="panel" id="csv-to-anki">
       <div class="section-heading">
-        <div><p class="step">03 / ANKI</p><h2>Ankiパッケージを作成</h2></div>
+        <div><p class="step">03 / CSV TO ANKI</p><h2>Ankiパッケージの編集・単語追加</h2></div>
         <p><code>.apkg</code> は <code>Data/Anki</code> に保存されます。</p>
       </div>
-      <div class="anki-layout">
-        <div class="preset-controls">
-          <label class="field-label" for="preset-select">保存済みプリセット</label>
-          <select id="preset-select"></select>
-          <label class="field-label" for="preset-name">プリセット名</label>
-          <input id="preset-name" type="text" value="標準">
-          <label class="field-label" for="deck-name">Ankiデッキ名</label>
-          <input id="deck-name" type="text" value="New Treasure Vocabulary">
-          <button id="save-preset" class="button secondary">設定を名前をつけて保存</button>
+      <div class="subsection-tabs" role="tablist" aria-label="Anki操作">
+        <button id="show-apkg-edit" class="subsection-tab active" type="button" role="tab" aria-selected="true">Anki Packageの編集</button>
+        <button id="show-apkg-add" class="subsection-tab" type="button" role="tab" aria-selected="false">Anki Packageへの単語追加</button>
+      </div>
+
+      <div id="apkg-edit-section" class="subsection-panel">
+        <div class="workflow-step">
+          <h3>既存のAPKGを読み込む</h3>
+          <div class="ocr-row">
+            <label for="apkg-upload">ローカルファイルを選択</label>
+            <input id="apkg-upload" type="file" accept=".apkg,application/octet-stream">
+            <label for="apkg-file">保存済みAPKG</label>
+            <select id="apkg-file"><option value="">APKGを選択</option></select>
+            <button id="load-apkg" class="button secondary">読み込む</button>
+          </div>
+          <p id="apkg-status" class="status" role="status"></p>
         </div>
-        <div class="field-selectors">
-          <fieldset><legend>カード表</legend><div id="front-fields" class="checks"></div></fieldset>
-          <fieldset><legend>カード裏</legend><div id="back-fields" class="checks"></div></fieldset>
-          <fieldset><legend>裏面の追加項目</legend><div id="extra-fields" class="checks"></div></fieldset>
+        <div class="anki-layout">
+          <div>
+            <p class="field-label">デッキ・サブデッキの階層</p>
+            <div id="deck-tree" class="deck-tree">既存APKGを読み込むと階層を表示します。</div>
+          </div>
+          <div>
+            <p class="field-label">階層一覧（変更前の名前 → 変更後の名前）</p>
+            <div id="deck-edit-list" class="deck-edit-list"></div>
+          </div>
+        </div>
+        <div class="workflow-step">
+          <h3>既存ノートを表形式で編集・削除</h3>
+          <p class="hint">セルを編集して保存するとノートID（GUID）は変更されません。編集前ファイルは元ファイルのタイムスタンプから <code>YYYYMMDD_hhmm</code> を名前に追加したバックアップとして残ります。バックアップは次からのリストに表示されません。</p>
+          <div class="table-scroll">
+            <table id="apkg-notes-table" class="data-table editable-table"></table>
+          </div>
+          <div class="button-row">
+            <button id="save-apkg-changes" class="button primary">編集を保存</button>
+          </div>
         </div>
       </div>
-      <div class="button-row">
-        <button id="create-anki" class="button primary">.apkgを作成</button>
-        <a id="anki-download" class="button secondary" hidden>作成したファイルをダウンロード</a>
+
+      <div id="apkg-add-section" class="subsection-panel" hidden>
+        <div class="workflow-step">
+          <h3>追加先のAPKGと追加するCSVを選択</h3>
+          <div class="ocr-row">
+            <label for="apkg-add-upload">ローカルAPKGを選択</label>
+            <input id="apkg-add-upload" type="file" accept=".apkg,application/octet-stream">
+            <label for="apkg-add-file">保存済みAPKG</label>
+            <select id="apkg-add-file"><option value="">APKGを選択</option></select>
+            <button id="load-apkg-add" class="button secondary">APKGを読み込む</button>
+          </div>
+          <div class="ocr-row">
+            <label for="apkg-csv-upload">追加するCSVを選択</label>
+            <input id="apkg-csv-upload" type="file" accept=".csv,text/csv">
+            <label for="apkg-add-csv-file">保存済みCSV</label>
+            <select id="apkg-add-csv-file"><option value="">CSVを選択</option></select>
+            <button id="load-apkg-add-csv" class="button secondary">CSVを読み込む</button>
+          </div>
+          <p id="apkg-add-status" class="status" role="status"></p>
+        </div>
+        <div class="anki-layout">
+          <div>
+            <p class="field-label">既存デッキから追加先を選択</p>
+            <select id="existing-deck-add-select"><option value="">既存デッキを選択しない</option></select>
+            <label class="field-label" for="new-deck-add-name">新規デッキ名・階層</label>
+            <input id="new-deck-add-name" type="text" placeholder="AAA::BBB::CCC">
+            <p class="hint">Ankiと同じ <code>::</code> 形式です。</p>
+            <label class="field-label" for="new-subdeck-add-name">追加するサブデッキ名（任意）</label>
+            <input id="new-subdeck-add-name" type="text" placeholder="Lesson 1">
+          </div>
+          <div>
+            <p class="field-label">既存デッキ・サブデッキの階層</p>
+            <div id="deck-add-tree" class="deck-tree">APKGを読み込むと階層を表示します。</div>
+          </div>
+        </div>
+        <div class="workflow-step">
+          <h3>CSVの追加範囲を絞り込む</h3>
+          <div class="filter-grid">
+            <label>Lesson番号<input id="lesson-add-filter" type="text" placeholder="1,3,5-8"></label>
+            <label>ページ番号<input id="page-add-filter" type="text" placeholder="10,12-20"></label>
+            <label>単語番号<input id="word-add-filter" type="text" placeholder="1-50,60"></label>
+          </div>
+          <div class="button-row">
+            <button id="filter-apkg-add-csv" class="button secondary">絞り込みを実行</button>
+          </div>
+          <p class="hint">カンマ区切りで複数指定、ハイフンで範囲指定できます。空欄は絞り込みなしです。全角数字・空白は無視します。</p>
+          <p class="field-label">絞り込まれたCSV（表形式）</p>
+          <div class="table-scroll">
+            <table id="apkg-filter-table" class="data-table" aria-label="絞り込まれたCSV"></table>
+          </div>
+        </div>
+        <div class="anki-layout">
+          <div class="preset-controls">
+            <label class="field-label" for="preset-select">保存済みプリセット</label>
+            <select id="preset-select"></select>
+            <label class="field-label" for="preset-name">プリセット名</label>
+            <input id="preset-name" type="text" value="標準">
+            <label class="field-label" for="deck-name">Ankiデッキ名</label>
+            <input id="deck-name" type="text" value="New Treasure Vocabulary">
+            <button id="save-preset" class="button secondary">設定を名前をつけて保存</button>
+          </div>
+          <div class="field-selectors">
+            <fieldset><legend>カード表</legend><div id="front-fields" class="checks"></div></fieldset>
+            <fieldset><legend>カード裏</legend><div id="back-fields" class="checks"></div></fieldset>
+            <fieldset><legend>裏面の追加項目</legend><div id="extra-fields" class="checks"></div></fieldset>
+          </div>
+        </div>
+        <div class="button-row">
+          <button id="add-to-apkg" class="button primary">選択したCSVをAPKGへ追加</button>
+        </div>
       </div>
-      <p id="anki-status" class="status" role="status"></p>
     </section>
   </main>
   <footer>写真・CSV・プリセット・Ankiファイルは <code>Data/</code> に保存され、Git管理対象外です。</footer>

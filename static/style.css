@@ -21,6 +21,40 @@ body { margin: 0; }
 .page-header p { margin: 0; color: #dcecf4; }
 .eyebrow, .step { font-size: .75rem; font-weight: 800; letter-spacing: .12em; }
 .local-badge { border: 1px solid #a6d9d4; border-radius: 999px; padding: 8px 14px; white-space: nowrap; }
+.page-nav {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid #dce4e9;
+  background: #ffffffee;
+  backdrop-filter: blur(8px);
+}
+.page-nav a {
+  padding: 8px 14px;
+  border: 1px solid #cbd7df;
+  border-radius: 999px;
+  color: #176e78;
+  font-weight: 800;
+  text-decoration: none;
+}
+.subsection-tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+.subsection-tab {
+  min-height: 42px;
+  padding: 9px 14px;
+  border: 1px solid #cbd7df;
+  border-radius: 8px;
+  background: #fff;
+  color: #344b5b;
+  font: inherit;
+  font-weight: 800;
+  cursor: pointer;
+}
+.subsection-tab.active { border-color: #176e78; background: #eaf5f4; color: #176e78; }
+.subsection-panel[hidden] { display: none; }
 main { width: min(1120px, calc(100% - 32px)); margin: 28px auto 50px; }
 .panel {
   margin: 20px 0;
@@ -35,6 +69,24 @@ main { width: min(1120px, calc(100% - 32px)); margin: 28px auto 50px; }
 .section-heading > p { margin: 0; color: #657384; }
 .step { margin: 0; color: #26818b; }
 .camera-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, .75fr); gap: 24px; }
+.photo-only-layout { grid-template-columns: minmax(0, .45fr) minmax(260px, 1fr); }
+.deck-tree, .deck-edit-list {
+  min-height: 120px;
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid #dce4e9;
+  border-radius: 8px;
+  background: #fbfcfd;
+}
+.deck-tree ul { margin: 4px 0 4px 18px; padding-left: 10px; }
+.deck-tree li { margin: 4px 0; }
+.deck-tree { font-family: ui-monospace, monospace; font-size: .88rem; line-height: 1.8; }
+.deck-edit-row { display: grid; grid-template-columns: minmax(140px, 1fr) auto minmax(140px, 1fr) auto; align-items: center; gap: 8px; padding: 5px 0; }
+.deck-edit-row input[type="text"] { min-height: 34px; padding: 6px; border: 1px solid #cbd7df; border-radius: 6px; }
+.filter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.filter-grid label { display: grid; gap: 6px; color: #3e5262; font-weight: 700; }
+.filter-grid input { min-height: 40px; padding: 8px; border: 1px solid #cbd7df; border-radius: 7px; }
 .camera-options { display: grid; grid-template-columns: auto minmax(190px, 250px); align-items: center; gap: 8px 12px; margin-bottom: 12px; }
 .camera-options label { font-weight: 700; }
 .camera-options select { min-height: 40px; padding: 8px; border: 1px solid #cbd7df; border-radius: 7px; background: white; }
@@ -83,6 +135,11 @@ textarea, input, select { font: inherit; }
 .ocr-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
 .ocr-row label { font-weight: 700; }
 .ocr-row select { min-width: 200px; min-height: 40px; padding: 8px; border: 1px solid #cbd7df; border-radius: 7px; }
+.ocr-photo-list { display: grid; min-width: min(520px, 100%); max-height: 220px; gap: 6px; overflow: auto; border: 1px solid #dce4e9; border-radius: 8px; padding: 8px; }
+.ocr-photo-row { display: grid; grid-template-columns: 18px 52px minmax(180px, 1fr); align-items: center; gap: 8px; }
+.ocr-photo-row input { margin: 0; }
+.ocr-photo-row label { color: #697887; font-size: .82rem; }
+.ocr-photo-row a { color: #176e78; overflow-wrap: anywhere; }
 .ocr-progress { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 14px; margin: 12px 0 4px; color: #176e78; font-size: .9rem; font-weight: 700; }
 .ocr-progress[hidden] { display: none; }
 .ocr-progress progress { width: min(240px, 42vw); height: 12px; accent-color: #176e78; }
@@ -106,4 +163,7 @@ footer { padding: 0 16px 30px; color: #657384; text-align: center; font-size: .8
   .camera-layout, .anki-layout { grid-template-columns: 1fr; }
   .camera-options { grid-template-columns: 1fr; }
   .field-selectors { grid-template-columns: 1fr; }
+  .photo-only-layout { grid-template-columns: 1fr; }
+  .filter-grid { grid-template-columns: 1fr; }
+  .deck-edit-row { grid-template-columns: 1fr; }
 }

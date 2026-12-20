@@ -12,16 +12,17 @@ const CSV_FIELDS = Object.keys(FIELD_LABELS);
 const DEFAULT_PRESET = {
   name: "標準",
   deck_name: "New Treasure Vocabulary",
-  front_fields: ["english_word"],
+  front_fields: ["meaning"],
   back_fields: ["part_of_speech", "meaning", "english_example", "japanese_translation"],
   extra_fields: ["lesson", "word_number", "page_number"],
 };
 
-const camera = document.querySelector("#camera");
-const canvas = document.querySelector("#capture-canvas");
-let cameraStream = null;
 let presets = [];
 let loadedCsvFile = "";
+let loadedApkgFile = "";
+let apkgDeckNames = [];
+let loadedAddApkgFile = "";
+let loadedAddCsvFile = "";
 
 async function requestJson(url, options = {}) {
   let response;
@@ -40,6 +41,7 @@ async function requestJson(url, options = {}) {
 
 function setStatus(id, message, isError = false) {
   const element = document.querySelector(`#${id}`);
+  if (!element) return;
   element.textContent = message;
   element.classList.toggle("error", isError);
 }
@@ -52,21 +54,25 @@ async function uploadPhoto(blob, filename) {
 
 async function refreshPhotos() {
   const photos = await requestJson("/api/photos");
-  const list = document.querySelector("#photo-list");
-  const select = document.querySelector("#ocr-photo");
+  const list = document.querySelector("#ocr-photo-list");
   list.replaceChildren();
-  select.replaceChildren(new Option("写真を選択", ""));
   for (const photo of photos) {
-    const card = document.createElement("div");
-    card.className = "photo-card";
-    const image = document.createElement("img");
-    image.src = photo.url;
-    image.alt = photo.name;
-    const name = document.createElement("span");
-    name.textContent = photo.name;
-    card.append(image, name);
-    list.append(card);
-    select.add(new Option(photo.name, photo.name));
+    const row = document.createElement("div");
+    row.className = "ocr-photo-row";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = photo.name;
+    checkbox.id = `ocr-photo-${photo.name}`;
+    const label = document.createElement("label");
+    label.htmlFor = checkbox.id;
+    label.textContent = "選択";
+    const link = document.createElement("a");
+    link.href = photo.url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = photo.name;
+    row.append(checkbox, label, link);
+    list.append(row);
   }
   if (!photos.length) list.textContent = "まだ写真がありません。";
 }
@@ -81,6 +87,16 @@ async function refreshCsvFiles() {
   if (!result.files.length) {
     setStatus("csv-file-status", "保存済みCSVがありません。Data/CSV にCSVを用意してください。", true);
   }
+}
+
+async function refreshAddCsvFiles() {
+  const result = await requestJson("/api/csv-files");
+  const select = document.querySelector("#apkg-add-csv-file");
+  select.replaceChildren(new Option("CSVを選択", ""));
+  result.files.forEach((filename) => select.add(new Option(filename, filename)));
+  if (result.default) select.value = result.default;
+  else if (result.files.length) select.value = result.files[0];
+  loadedAddCsvFile = select.value;
 }
 
 function renderCsvTable(tableId, rows, editable = false) {
@@ -170,7 +186,7 @@ document.querySelector("#csv-file").addEventListener("change", () => {
   resetGeneratedCsv();
 });
 
-document.querySelector("#ocr-photo").addEventListener("change", () => {
+document.querySelector("#ocr-photo-list").addEventListener("change", () => {
   document.querySelector("#ocr-content").value = "";
   document.querySelector("#ocr-alternate-content").value = "";
   document.querySelector("#ocr-progress").hidden = true;
@@ -196,88 +212,9 @@ document.querySelector("#load-csv").addEventListener("click", async () => {
   }
 });
 
-async function startCamera() {
-  cameraStream?.getTracks().forEach((track) => track.stop());
-  cameraStream = null;
-  camera.srcObject = null;
-  document.querySelector("#take-photo").disabled = true;
-  document.querySelector("#stop-camera").disabled = true;
-  setStatus("photo-status", "カメラを起動しています…");
-
-  const resolution = document.querySelector("#camera-resolution").value;
-  const videoConstraints = { facingMode: { ideal: "environment" } };
-  if (resolution !== "auto") {
-    const [width, height] = resolution.split("x").map(Number);
-    videoConstraints.width = { ideal: width };
-    videoConstraints.height = { ideal: height };
-  }
-
-  try {
-    cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: videoConstraints,
-      audio: false,
-    });
-    camera.srcObject = cameraStream;
-    const settings = cameraStream.getVideoTracks()[0]?.getSettings();
-    const actualResolution = settings?.width && settings?.height
-      ? `${settings.width} × ${settings.height}`
-      : "不明";
-    document.querySelector("#take-photo").disabled = false;
-    document.querySelector("#stop-camera").disabled = false;
-    setStatus("photo-status", `カメラを起動しました（実際の解像度: ${actualResolution}）。`);
-  } catch (error) {
-    setStatus("photo-status", `カメラを起動できません: ${error.message}`, true);
-  }
-}
-
-document.querySelector("#start-camera").addEventListener("click", startCamera);
-
-document.querySelector("#camera-resolution").addEventListener("change", () => {
-  if (cameraStream) startCamera();
-});
-
-document.querySelector("#stop-camera").addEventListener("click", () => {
-  cameraStream?.getTracks().forEach((track) => track.stop());
-  cameraStream = null;
-  camera.srcObject = null;
-  document.querySelector("#take-photo").disabled = true;
-  document.querySelector("#stop-camera").disabled = true;
-});
-
-document.querySelector("#take-photo").addEventListener("click", async () => {
-  if (!camera.videoWidth) return;
-  canvas.width = camera.videoWidth;
-  canvas.height = camera.videoHeight;
-  canvas.getContext("2d").drawImage(camera, 0, 0);
-  canvas.toBlob(async (blob) => {
-    try {
-      await uploadPhoto(blob, "capture.jpg");
-      await refreshPhotos();
-      setStatus("photo-status", "Data/Photo に写真を保存しました。");
-    } catch (error) {
-      setStatus("photo-status", error.message, true);
-    }
-  }, "image/jpeg", 0.94);
-});
-
-document.querySelector("#photo-upload").addEventListener("change", async (event) => {
-  try {
-    for (const file of event.target.files) await uploadPhoto(file, file.name);
-    await refreshPhotos();
-    setStatus("photo-status", `${event.target.files.length} 件の画像を保存しました。`);
-    event.target.value = "";
-  } catch (error) {
-    setStatus("photo-status", error.message, true);
-  }
-});
-
-document.querySelector("#refresh-photos").addEventListener("click", () => {
-  refreshPhotos().catch((error) => setStatus("photo-status", error.message, true));
-});
-
 document.querySelector("#run-ocr").addEventListener("click", async () => {
-  const filename = document.querySelector("#ocr-photo").value;
-  if (!filename) return setStatus("csv-status", "OCRする写真を選択してください。", true);
+  const filenames = [...document.querySelectorAll("#ocr-photo-list input:checked")].map((input) => input.value);
+  if (!filenames.length) return setStatus("csv-status", "OCRする写真を複数選択してください。", true);
   if (!selectedCsvIsLoaded()) return;
   const button = document.querySelector("#run-ocr");
   const progress = document.querySelector("#ocr-progress");
@@ -298,7 +235,9 @@ document.querySelector("#run-ocr").addEventListener("click", async () => {
     const stage = stages.filter((item) => elapsed >= item.after).at(-1);
     currentPercent = stage.percent;
     progressBar.value = currentPercent;
-    progressText.textContent = `OCRを実行中です（${stage.label}・推定 ${currentPercent}%）`;
+    const elapsedSeconds = Math.floor(elapsed / 1000);
+    progressText.textContent =
+      `${filenames.length}件のOCRを実行中です（${stage.label}・経過 ${elapsedSeconds}秒・推定 ${currentPercent}%）`;
   };
   progress.hidden = false;
   updateProgress();
@@ -306,17 +245,21 @@ document.querySelector("#run-ocr").addEventListener("click", async () => {
   button.disabled = true;
   setStatus("csv-status", "");
   try {
-    const result = await requestJson(`/api/ocr/${encodeURIComponent(filename)}`, { method: "POST" });
-    document.querySelector("#ocr-content").value = result.text;
-    document.querySelector("#ocr-alternate-content").value = result.alternate_text || "";
+    const results = [];
+    for (const filename of filenames) {
+      results.push(await requestJson(`/api/ocr/${encodeURIComponent(filename)}`, { method: "POST" }));
+    }
+    document.querySelector("#ocr-content").value = results.map((result) => result.text).filter(Boolean).join("\n\n");
+    document.querySelector("#ocr-alternate-content").value = results.map((result) => result.alternate_text || "").filter(Boolean).join("\n\n");
     resetGeneratedCsv();
     currentPercent = 100;
     progressBar.value = currentPercent;
     progressText.textContent = "OCR完了（100%）";
-    if (!result.text.trim()) {
-      setStatus("csv-status", result.warning || "文字を読み取れませんでした。写真を確認してください。", true);
+    const combinedText = document.querySelector("#ocr-content").value;
+    if (!combinedText.trim()) {
+      setStatus("csv-status", "文字を読み取れませんでした。選択した写真を確認してください。", true);
     } else {
-      setStatus("csv-status", `OCRが完了しました（${result.text.trim().length}文字）。読み取り結果を確認してください。`);
+      setStatus("csv-status", `${filenames.length}件の写真でOCRが完了しました（${combinedText.trim().length}文字）。読み取り結果を確認してください。`);
     }
   } catch (error) {
     progressText.textContent = `OCRを中断しました（推定 ${currentPercent}%）`;
@@ -329,9 +272,9 @@ document.querySelector("#run-ocr").addEventListener("click", async () => {
 
 document.querySelector("#create-gemini-csv").addEventListener("click", async () => {
   if (!selectedCsvIsLoaded()) return;
-  const photo = document.querySelector("#ocr-photo").value;
+  const photos = [...document.querySelectorAll("#ocr-photo-list input:checked")].map((input) => input.value);
   const ocrText = document.querySelector("#ocr-content").value;
-  if (!photo) return setStatus("gemini-status", "Geminiに渡す写真を選択してください。", true);
+  if (!photos.length) return setStatus("gemini-status", "Geminiに渡す写真を選択してください。", true);
   if (!ocrText.trim()) return setStatus("gemini-status", "先にローカルOCRを実行してください。", true);
 
   const button = document.querySelector("#create-gemini-csv");
@@ -343,7 +286,7 @@ document.querySelector("#create-gemini-csv").addEventListener("click", async () 
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         file: loadedCsvFile,
-        photo,
+        photos,
         ocr_text: ocrText,
         alternate_ocr_text: document.querySelector("#ocr-alternate-content").value,
       }),
@@ -398,6 +341,332 @@ function readFieldChecks(containerId) {
   return [...document.querySelectorAll(`#${containerId} input:checked`)].map((input) => input.value);
 }
 
+async function refreshApkgFiles() {
+  const result = await requestJson("/api/apkg-files");
+  const select = document.querySelector("#apkg-file");
+  select.replaceChildren(new Option("APKGを選択", ""));
+  result.files.forEach((filename) => select.add(new Option(filename, filename)));
+  const addSelect = document.querySelector("#apkg-add-file");
+  addSelect.replaceChildren(new Option("APKGを選択", ""));
+  result.files.forEach((filename) => addSelect.add(new Option(filename, filename)));
+}
+
+function appendDeckTree(container, tree) {
+  const list = document.createElement("ul");
+  for (const [name, children] of Object.entries(tree)) {
+    const item = document.createElement("li");
+    item.textContent = name;
+    if (Object.keys(children).length) appendDeckTree(item, children);
+    list.append(item);
+  }
+  container.replaceChildren(list);
+}
+
+function appendDeckNameList(container, deckNames) {
+  container.replaceChildren();
+  if (!deckNames.length) {
+    container.textContent = "表示できるデッキ階層がありません。";
+    return;
+  }
+  container.textContent = deckNames.join("\n");
+  container.style.whiteSpace = "pre-wrap";
+}
+
+function filteredDeckNames(deckNames, selectedDeck) {
+  if (!selectedDeck) return deckNames;
+  return deckNames.filter(
+    (deckName) => deckName === selectedDeck || deckName.startsWith(`${selectedDeck}::`),
+  );
+}
+
+function renderDeckEditors(deckNames) {
+  const container = document.querySelector("#deck-edit-list");
+  container.replaceChildren();
+  for (const deckName of deckNames) {
+    const row = document.createElement("div");
+    row.className = "deck-edit-row";
+    const oldName = document.createElement("span");
+    oldName.textContent = deckName;
+    oldName.dataset.deckName = deckName;
+    const arrow = document.createElement("span");
+    arrow.textContent = "→";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = deckName;
+    input.dataset.originalName = deckName;
+    input.setAttribute("aria-label", `${deckName} の変更後の名前`);
+    const deleteLabel = document.createElement("label");
+    const deleteInput = document.createElement("input");
+    deleteInput.type = "checkbox";
+    deleteInput.dataset.deleteDeck = deckName;
+    deleteLabel.append(deleteInput, " 削除");
+    row.append(oldName, arrow, input, deleteLabel);
+    container.append(row);
+  }
+}
+
+function renderApkgNotes(notes) {
+  const table = document.querySelector("#apkg-notes-table");
+  table.replaceChildren();
+  const columns = ["deck_name", ...CSV_FIELDS, "_delete"];
+  const labels = { deck_name: "デッキ", ...FIELD_LABELS, _delete: "削除" };
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const column of columns) {
+    const header = document.createElement("th");
+    header.textContent = labels[column];
+    headRow.append(header);
+  }
+  head.append(headRow);
+  const body = document.createElement("tbody");
+  for (const note of notes) {
+    const row = document.createElement("tr");
+    row.dataset.guid = note.guid;
+    for (const column of columns) {
+      const cell = document.createElement("td");
+      if (column === "_delete") {
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.dataset.noteDelete = note.guid;
+        cell.append(input);
+      } else if (column === "deck_name") {
+        cell.textContent = note[column] || "";
+      } else {
+        const input = document.createElement("input");
+        input.type = "text";
+        input.value = note[column] || "";
+        input.dataset.noteField = column;
+        cell.append(input);
+      }
+      row.append(cell);
+    }
+    body.append(row);
+  }
+  table.append(head, body);
+}
+
+function applyApkgData(result) {
+  loadedApkgFile = result.file;
+  apkgDeckNames = result.deck_names || [];
+  const tree = document.querySelector("#deck-tree");
+  appendDeckNameList(tree, apkgDeckNames);
+  renderDeckEditors(apkgDeckNames);
+  renderApkgNotes(result.notes || []);
+
+  const existingSelect = document.querySelector("#existing-deck-select");
+  if (existingSelect) {
+    existingSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
+    apkgDeckNames.forEach((deckName) => existingSelect.add(new Option(deckName, deckName)));
+  }
+  const addExistingSelect = document.querySelector("#existing-deck-add-select");
+  addExistingSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
+  apkgDeckNames.forEach((deckName) => addExistingSelect.add(new Option(deckName, deckName)));
+  appendDeckNameList(
+    document.querySelector("#deck-add-tree"),
+    filteredDeckNames(apkgDeckNames, addExistingSelect.value),
+  );
+
+  setStatus("apkg-status", `${result.file} を読み込みました（デッキ ${apkgDeckNames.length}件・ノート ${(result.notes || []).length}件）。`);
+}
+
+document.querySelector("#apkg-upload").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const form = new FormData();
+  form.append("apkg", file, file.name);
+  try {
+    const result = await requestJson("/api/apkg", { method: "POST", body: form });
+    await refreshApkgFiles();
+    document.querySelector("#apkg-file").value = result.file;
+    applyApkgData(result);
+  } catch (error) {
+    setStatus("apkg-status", error.message, true);
+  } finally {
+    event.target.value = "";
+  }
+});
+
+document.querySelector("#load-apkg").addEventListener("click", async () => {
+  const filename = document.querySelector("#apkg-file").value;
+  if (!filename) return setStatus("apkg-status", "読み込むAPKGを選択してください。", true);
+  try {
+    const result = await requestJson("/api/apkg/load", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file: filename }),
+    });
+    applyApkgData(result);
+  } catch (error) {
+    setStatus("apkg-status", error.message, true);
+  }
+});
+
+function showApkgSubsection(mode) {
+  const editSection = document.querySelector("#apkg-edit-section");
+  const addSection = document.querySelector("#apkg-add-section");
+  const editTab = document.querySelector("#show-apkg-edit");
+  const addTab = document.querySelector("#show-apkg-add");
+  editSection.hidden = mode !== "edit";
+  addSection.hidden = mode !== "add";
+  editTab.classList.toggle("active", mode === "edit");
+  addTab.classList.toggle("active", mode === "add");
+  editTab.setAttribute("aria-selected", mode === "edit" ? "true" : "false");
+  addTab.setAttribute("aria-selected", mode === "add" ? "true" : "false");
+}
+
+document.querySelector("#show-apkg-edit").addEventListener("click", () => showApkgSubsection("edit"));
+document.querySelector("#show-apkg-add").addEventListener("click", () => showApkgSubsection("add"));
+
+document.querySelector("#apkg-add-upload").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const form = new FormData();
+  form.append("apkg", file, file.name);
+  try {
+    const result = await requestJson("/api/apkg", { method: "POST", body: form });
+    await refreshApkgFiles();
+    document.querySelector("#apkg-add-file").value = result.file;
+    loadedAddApkgFile = result.file;
+    apkgDeckNames = result.deck_names || [];
+    const addExistingSelect = document.querySelector("#existing-deck-add-select");
+    addExistingSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
+    (result.deck_names || []).forEach((deckName) => addExistingSelect.add(new Option(deckName, deckName)));
+    appendDeckNameList(document.querySelector("#deck-add-tree"), result.deck_names || []);
+    setStatus("apkg-add-status", `${result.file} を読み込みました。`);
+  } catch (error) {
+    setStatus("apkg-add-status", error.message, true);
+  } finally {
+    event.target.value = "";
+  }
+});
+
+document.querySelector("#load-apkg-add").addEventListener("click", async () => {
+  const filename = document.querySelector("#apkg-add-file").value;
+  if (!filename) return setStatus("apkg-add-status", "読み込むAPKGを選択してください。", true);
+  try {
+    const result = await requestJson("/api/apkg/load", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file: filename }),
+    });
+    loadedAddApkgFile = result.file;
+    apkgDeckNames = result.deck_names || [];
+    const addExistingSelect = document.querySelector("#existing-deck-add-select");
+    addExistingSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
+    (result.deck_names || []).forEach((deckName) => addExistingSelect.add(new Option(deckName, deckName)));
+    appendDeckNameList(document.querySelector("#deck-add-tree"), result.deck_names || []);
+    setStatus("apkg-add-status", `${result.file} を読み込みました。`);
+  } catch (error) {
+    setStatus("apkg-add-status", error.message, true);
+  }
+});
+
+document.querySelector("#existing-deck-add-select").addEventListener("change", (event) => {
+  appendDeckNameList(
+    document.querySelector("#deck-add-tree"),
+    filteredDeckNames(apkgDeckNames, event.target.value),
+  );
+});
+
+document.querySelector("#apkg-csv-upload").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const form = new FormData();
+  form.append("csv", file, file.name);
+  try {
+    const result = await requestJson("/api/csv/upload", { method: "POST", body: form });
+    await refreshAddCsvFiles();
+    document.querySelector("#apkg-add-csv-file").value = result.file;
+    loadedAddCsvFile = result.file;
+    setStatus("apkg-add-status", `${result.file} を読み込みました（${result.rows.length}行）。`);
+  } catch (error) {
+    setStatus("apkg-add-status", error.message, true);
+  } finally {
+    event.target.value = "";
+  }
+});
+
+document.querySelector("#apkg-add-csv-file").addEventListener("change", (event) => {
+  loadedAddCsvFile = event.target.value;
+});
+
+document.querySelector("#load-apkg-add-csv").addEventListener("click", async () => {
+  const filename = document.querySelector("#apkg-add-csv-file").value;
+  if (!filename) return setStatus("apkg-add-status", "読み込むCSVを選択してください。", true);
+  try {
+    const result = await requestJson(`/api/csv?file=${encodeURIComponent(filename)}`);
+    loadedAddCsvFile = result.file;
+    renderCsvTable("apkg-filter-table", result.rows);
+    setStatus("apkg-add-status", `${result.file} を読み込みました（${result.rows.length}行）。`);
+  } catch (error) {
+    setStatus("apkg-add-status", error.message, true);
+  }
+});
+
+document.querySelector("#filter-apkg-add-csv").addEventListener("click", async () => {
+  if (!loadedAddCsvFile) return setStatus("apkg-add-status", "先に追加するCSVを読み込んでください。", true);
+  try {
+    const result = await requestJson("/api/csv/filter", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        file: loadedAddCsvFile,
+        lesson_filter: document.querySelector("#lesson-add-filter").value,
+        page_filter: document.querySelector("#page-add-filter").value,
+        word_filter: document.querySelector("#word-add-filter").value,
+      }),
+    });
+    renderCsvTable("apkg-filter-table", result.rows);
+    setStatus("apkg-add-status", `${result.rows.length}件に絞り込みました。`);
+  } catch (error) {
+    setStatus("apkg-add-status", error.message, true);
+  }
+});
+
+document.querySelector("#save-apkg-changes").addEventListener("click", async () => {
+  if (!loadedApkgFile) return setStatus("apkg-status", "先に既存APKGを読み込んでください。", true);
+  const deckRenames = {};
+  const deckDeletes = [];
+  document.querySelectorAll("#deck-edit-list .deck-edit-row").forEach((row) => {
+    const input = row.querySelector("input[type=text]");
+    const deleteInput = row.querySelector("input[type=checkbox]");
+    const original = input.dataset.originalName;
+    const renamed = input.value.trim();
+    if (deleteInput.checked) deckDeletes.push(original);
+    else if (renamed && renamed !== original) deckRenames[original] = renamed;
+  });
+  const noteUpdates = [];
+  const noteDeletes = [];
+  document.querySelectorAll("#apkg-notes-table tbody tr").forEach((row) => {
+    if (row.querySelector("[data-note-delete]").checked) {
+      noteDeletes.push(row.dataset.guid);
+      return;
+    }
+    const fields = {};
+    row.querySelectorAll("[data-note-field]").forEach((input) => {
+      fields[input.dataset.noteField] = input.value;
+    });
+    noteUpdates.push({ guid: row.dataset.guid, fields });
+  });
+  try {
+    const result = await requestJson("/api/apkg/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        file: loadedApkgFile,
+        deck_renames: deckRenames,
+        deck_deletes: deckDeletes,
+        note_updates: noteUpdates,
+        note_deletes: noteDeletes,
+      }),
+    });
+    applyApkgData(result);
+    setStatus("apkg-status", `${result.file} に変更を保存しました。`);
+  } catch (error) {
+    setStatus("apkg-status", error.message, true);
+  }
+});
+
 function applyPreset(preset) {
   document.querySelector("#preset-name").value = preset.name;
   document.querySelector("#deck-name").value = preset.deck_name;
@@ -439,13 +708,13 @@ document.querySelector("#save-preset").addEventListener("click", async () => {
     });
     presets = result.presets;
     await loadPresets(preset.name);
-    setStatus("anki-status", `プリセット「${preset.name}」を保存しました。`);
+    setStatus("apkg-add-status", `プリセット「${preset.name}」を保存しました。`);
   } catch (error) {
-    setStatus("anki-status", error.message, true);
+    setStatus("apkg-add-status", error.message, true);
   }
 });
 
-document.querySelector("#create-anki").addEventListener("click", async () => {
+document.querySelector("#add-to-apkg").addEventListener("click", async () => {
   const preset = {
     name: document.querySelector("#preset-name").value,
     deck_name: document.querySelector("#deck-name").value,
@@ -453,28 +722,52 @@ document.querySelector("#create-anki").addEventListener("click", async () => {
     back_fields: readFieldChecks("back-fields"),
     extra_fields: readFieldChecks("extra-fields"),
   };
+  if (!loadedAddApkgFile) return setStatus("apkg-add-status", "追加先のAPKGを読み込んでください。", true);
+  if (!loadedAddCsvFile) return setStatus("apkg-add-status", "追加するCSVを選択してください。", true);
+  const existingDeck = document.querySelector("#existing-deck-add-select").value;
+  const newDeck = document.querySelector("#new-deck-add-name").value.trim();
+  const subdeck = document.querySelector("#new-subdeck-add-name").value.trim();
+  const destinationDeck = newDeck || existingDeck;
+  if (!destinationDeck) {
+    return setStatus("apkg-add-status", "既存デッキを選択するか、新規デッキ名・階層を入力してください。", true);
+  }
   try {
-    const result = await requestJson("/api/anki", {
+    const result = await requestJson("/api/apkg/add", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ preset, csv_file: document.querySelector("#csv-file").value || undefined }),
+      body: JSON.stringify({
+        preset,
+        file: loadedAddApkgFile,
+        csv_file: loadedAddCsvFile,
+        destination_deck_name: destinationDeck,
+        destination_subdeck_name: subdeck,
+        lesson_filter: document.querySelector("#lesson-add-filter").value,
+        page_filter: document.querySelector("#page-add-filter").value,
+        word_filter: document.querySelector("#word-add-filter").value,
+      }),
     });
-    const link = document.querySelector("#anki-download");
-    link.href = result.url;
-    link.download = result.filename;
-    link.hidden = false;
-    setStatus("anki-status", `Data/Anki/${result.filename} を作成しました。`);
+    loadedAddApkgFile = result.file;
+    apkgDeckNames = result.deck_names || [];
+    appendDeckNameList(document.querySelector("#deck-add-tree"), apkgDeckNames);
+    setStatus("apkg-add-status", `${result.file} に単語を追加しました。`);
   } catch (error) {
-    setStatus("anki-status", error.message, true);
+    setStatus("apkg-add-status", error.message, true);
   }
 });
 
 async function initialize() {
-  await Promise.all([refreshPhotos(), refreshCsvFiles(), loadPresets()]);
+  await Promise.all([
+    refreshPhotos(),
+    refreshCsvFiles(),
+    refreshAddCsvFiles(),
+    refreshApkgFiles(),
+    loadPresets(),
+  ]);
 }
 
 initialize().catch((error) => {
   setStatus("photo-status", error.message, true);
   setStatus("csv-file-status", error.message, true);
-  setStatus("anki-status", error.message, true);
+  setStatus("apkg-status", error.message, true);
+  setStatus("apkg-add-status", error.message, true);
 });

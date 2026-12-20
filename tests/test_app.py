@@ -21,6 +21,11 @@ class AppTests(unittest.TestCase):
             patch.object(app_module, "ANKI_DIR", self.data_dir / "Anki"),
             patch.object(app_module, "CONFIG_DIR", self.data_dir / "config"),
             patch.object(app_module, "PRESET_FILE", self.data_dir / "config" / "anki_presets.json"),
+            patch.object(
+                app_module,
+                "GEMINI_API_KEY_FILE",
+                self.data_dir / "config" / "gemini_api_key.txt",
+            ),
             patch.object(app_module, "CSV_FILE", self.data_dir / "CSV" / "vocabulary.csv"),
         ]
         for patcher in self.path_patches:
@@ -51,28 +56,47 @@ class AppTests(unittest.TestCase):
     def test_ocr_preprocesses_and_upscales_low_resolution_image(self):
         image_path = self.data_dir / "Photo" / "lesson.jpg"
         Image.new("RGB", (100, 80), "white").save(image_path)
-        with patch("pytesseract.image_to_string", return_value="recognized words") as ocr:
+        with patch(
+            "pytesseract.image_to_string",
+            side_effect=["recognized words", "alternate words"],
+        ) as ocr:
             response = self.client.post("/api/ocr/lesson.jpg")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["text"], "recognized words")
+        self.assertEqual(response.json["alternate_text"], "alternate words")
         image_argument = ocr.call_args.args[0]
         self.assertEqual(image_argument.size, (1200, 960))
-        self.assertEqual(ocr.call_args.kwargs["config"], "--psm 6")
+        self.assertEqual(ocr.call_args_list[0].kwargs["config"], "--psm 6")
+        self.assertEqual(ocr.call_args_list[1].kwargs["config"], "--psm 11")
 
     def test_ocr_splits_a_landscape_spread_and_keeps_page_order(self):
         image_path = self.data_dir / "Photo" / "spread.jpg"
         Image.new("RGB", (400, 300), "white").save(image_path)
         with patch(
             "pytesseract.image_to_string",
-            side_effect=["left page", "right page"],
+            side_effect=["left page", "left alternate", "right page", "right alternate"],
         ) as ocr:
             response = self.client.post("/api/ocr/spread.jpg")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["text"], "left page\n\nright page")
-        self.assertEqual(ocr.call_count, 2)
-        self.assertEqual([call.args[0].size for call in ocr.call_args_list], [(800, 1200)] * 2)
+        self.assertEqual(response.json["alternate_text"], "left alternate\n\nright alternate")
+        self.assertEqual(ocr.call_count, 4)
+        self.assertEqual([call.args[0].size for call in ocr.call_args_list], [(800, 1200)] * 4)
+
+    def test_ocr_uses_alternate_layout_when_main_layout_finds_no_text(self):
+        image_path = self.data_dir / "Photo" / "alternate.jpg"
+        Image.new("RGB", (100, 80), "white").save(image_path)
+        with patch(
+            "pytesseract.image_to_string",
+            side_effect=[" \n", "alternate words"],
+        ):
+            response = self.client.post("/api/ocr/alternate.jpg")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["text"], "alternate words")
+        self.assertEqual(response.json["alternate_text"], "")
 
     def test_ocr_does_not_upscale_an_already_detailed_page(self):
         with Image.new("RGB", (1600, 2400), "white") as image:
@@ -118,7 +142,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["text"], "")
         self.assertIn("文字を読み取れませんでした", response.json["warning"])
-        ocr.assert_called_once()
+        self.assertEqual(ocr.call_count, 2)
 
     def test_csv_requires_expected_headers_and_saves_valid_csv(self):
         invalid = self.client.put("/api/csv", json={"content": "word,meaning\nhello,こんにちは\n"})
@@ -173,6 +197,81 @@ class AppTests(unittest.TestCase):
             app_module.read_vocabulary_csv(mapped.json["content"])[0]["english_word"],
             "apple",
         )
+
+    def test_gemini_creates_csv_from_selected_photo_and_both_ocr_results(self):
+        photo_path = self.data_dir / "Photo" / "lesson-1.jpg"
+        Image.new("RGB", (20, 20), "white").save(photo_path)
+        csv_path = self.data_dir / "CSV" / "lesson-1.csv"
+        csv_path.write_text(",".join(app_module.CSV_FIELDS) + "\n", encoding="utf-8")
+        app_module.GEMINI_API_KEY_FILE.write_text("test-api-key\n", encoding="utf-8")
+        generated = (
+            ",".join(app_module.CSV_FIELDS)
+            + "\n1,2,apple,noun,りんご,An apple.,りんご。,10\n"
+        )
+        with patch("app.generate_gemini_csv", return_value=generated) as generate:
+            response = self.client.post(
+                "/api/gemini/csv",
+                json={
+                    "file": "lesson-1.csv",
+                    "photo": "lesson-1.jpg",
+                    "ocr_text": "apple りんご",
+                    "alternate_ocr_text": "apple noun",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["rows"][0]["english_word"], "apple")
+        self.assertEqual(response.json["fields"], app_module.CSV_FIELDS)
+        self.assertEqual(response.json["file"], "lesson-1.csv")
+        generate.assert_called_once_with(
+            "test-api-key",
+            photo_path,
+            "apple りんご",
+            "apple noun",
+        )
+
+    def test_gemini_reports_the_local_api_key_path_when_missing(self):
+        Image.new("RGB", (20, 20), "white").save(self.data_dir / "Photo" / "lesson.jpg")
+        (self.data_dir / "CSV" / "lesson.csv").write_text(
+            ",".join(app_module.CSV_FIELDS) + "\n",
+            encoding="utf-8",
+        )
+        response = self.client.post(
+            "/api/gemini/csv",
+            json={
+                "file": "lesson.csv",
+                "photo": "lesson.jpg",
+                "ocr_text": "apple",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Data/config/gemini_api_key.txt", response.json["error"])
+
+    def test_gemini_sdk_receives_preprocessed_photo_and_ocr_context(self):
+        photo_path = self.data_dir / "Photo" / "lesson.jpg"
+        Image.new("RGB", (100, 80), "white").save(photo_path)
+        generated = ",".join(app_module.CSV_FIELDS) + "\n"
+        with patch("google.genai.Client") as client_factory:
+            client = client_factory.return_value
+            client.models.generate_content.return_value.text = generated
+            result = app_module.generate_gemini_csv(
+                "test-api-key",
+                photo_path,
+                "main OCR",
+                "alternate OCR",
+            )
+
+        self.assertEqual(result, generated.strip())
+        request = client.models.generate_content.call_args.kwargs
+        self.assertEqual(request["model"], app_module.GEMINI_MODEL)
+        self.assertEqual(request["config"].temperature, 0)
+        self.assertEqual(
+            request["config"].thinking_config.thinking_level.value.lower(),
+            "low",
+        )
+        self.assertIn("main OCR", request["contents"][0])
+        self.assertIn("alternate OCR", request["contents"][0])
+        self.assertEqual(request["contents"][1].inline_data.mime_type, "image/jpeg")
 
     def test_csv_list_creates_a_selectable_starter_when_directory_is_empty(self):
         response = self.client.get("/api/csv-files")
@@ -267,6 +366,7 @@ class AppTests(unittest.TestCase):
                 "file": "lesson-1.csv",
                 "photo": photo_name,
                 "ocr_text": "apple 名詞 りんご",
+                "alternate_ocr_text": "alternate apple entry",
                 "mapping_report": {"warnings": ["header missing"]},
                 "mapped_content": ",".join(app_module.CSV_FIELDS) + "\n",
             },
@@ -274,12 +374,17 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.json)
         self.assertIn("Data/Photo/lesson-1.jpg", response.json["content"])
         self.assertIn("apple 名詞 りんご", response.json["content"])
+        self.assertIn("alternate apple entry", response.json["content"])
         self.assertIn("Data/CSV/lesson-1.csv", response.json["content"])
 
     def test_homepage_and_prompt_are_available(self):
         page = self.client.get("/")
         self.assertEqual(page.status_code, 200)
         self.assertIn("Anki Deck Maker".encode(), page.data)
+        self.assertIn("GeminiでCSVを作成".encode(), page.data)
+        self.assertIn("GitHubへ登録・コミットしない".encode(), page.data)
+        self.assertIn('id="csv-table"'.encode(), page.data)
+        self.assertNotIn("OCR結果を保存済みCSVの列へマッピング".encode(), page.data)
         prompt = self.client.get("/api/prompt")
         self.assertEqual(prompt.status_code, 200)
         self.assertIn("Data/Photo/", prompt.json["content"])

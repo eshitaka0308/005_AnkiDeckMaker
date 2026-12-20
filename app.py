@@ -22,8 +22,10 @@ CSV_DIR = DATA_DIR / "CSV"
 ANKI_DIR = DATA_DIR / "Anki"
 CONFIG_DIR = DATA_DIR / "config"
 PRESET_FILE = CONFIG_DIR / "anki_presets.json"
+GEMINI_API_KEY_FILE = CONFIG_DIR / "gemini_api_key.txt"
 CSV_FILE = CSV_DIR / "vocabulary.csv"
 PROMPT_FILE = ROOT_DIR / ".github" / "prompts" / "extract-vocabulary.prompt.md"
+GEMINI_MODEL = "gemini-helium"
 
 CSV_FIELDS = [
     "lesson",
@@ -441,6 +443,66 @@ def map_ocr_to_vocabulary_csv(content: str) -> tuple[str, dict[str, Any]]:
     return serialize_vocabulary(mapped_rows), report
 
 
+def generate_gemini_csv(
+    api_key: str, photo_path: Path, ocr_text: str, alternate_ocr_text: str
+) -> str:
+    from google import genai
+    from google.genai import errors, types
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(photo_path) as image:
+            pages = preprocess_ocr_images(image)
+    except UnidentifiedImageError as error:
+        raise ValueError(f"画像ファイルを開けません: {error}") from error
+
+    prompt = (
+        "写真に写っている単語帳の語彙を、画像を最優先にして読み取ってください。"
+        "下の2種類のローカルOCR結果は照合用で、誤認識があれば画像に合わせて修正します。"
+        "見える語彙を印刷順にすべて出力し、読めない値は推測せず空欄にしてください。"
+        "word_numberは各見出し語に対応する番号を読み、Lesson見出しやページ番号と混同しないでください。"
+        "part_of_speechは日本語の品詞名にし、名/形/動/副はそれぞれ名詞/形容詞/動詞/副詞です。"
+        "meaningは見出し語の意味、english_exampleとjapanese_translationは例文とその和訳、"
+        "lessonとpage_numberは印刷された値です。英語の綴りと句読点を保ち、日本語の不要な空白と発音記号は除いてください。"
+        "意味と例文訳を混ぜないでください。"
+        "CSV以外の説明やMarkdown囲みは一切出力しないでください。"
+        f"ヘッダーと列順は必ず次の通りです: {','.join(CSV_FIELDS)}\n"
+        f"ローカルOCR:\n{ocr_text}\n"
+        f"補助OCR:\n{alternate_ocr_text}"
+    )
+    image_parts = []
+    for page in pages:
+        if max(page.size) > 1600:
+            scale = 1600 / max(page.size)
+            page = page.resize(
+                (round(page.width * scale), round(page.height * scale)),
+                Image.Resampling.LANCZOS,
+            )
+        image_buffer = io.BytesIO()
+        page.convert("RGB").save(image_buffer, format="JPEG", quality=82, optimize=True)
+        image_parts.append(
+            types.Part.from_bytes(data=image_buffer.getvalue(), mime_type="image/jpeg")
+        )
+
+    client = genai.Client(api_key=api_key)
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[prompt, *image_parts],
+            config=types.GenerateContentConfig(
+                temperature=0,
+                max_output_tokens=8192,
+                thinking_config=types.ThinkingConfig(thinking_level="low"),
+            ),
+        )
+    except errors.APIError as error:
+        safe_error = str(error).replace(api_key, "[redacted]")
+        raise ValueError(f"Gemini APIの呼び出しに失敗しました: {safe_error}") from error
+    if not response.text or not response.text.strip():
+        raise ValueError("GeminiからCSVが返されませんでした。")
+    return response.text.strip()
+
+
 def merge_vocabulary_rows(
     existing_rows: list[dict[str, str]], incoming_rows: list[dict[str, str]]
 ) -> tuple[list[dict[str, str]], dict[str, int]]:
@@ -590,11 +652,23 @@ def create_app() -> Flask:
 
             with Image.open(photo_path) as image:
                 pages = preprocess_ocr_images(image)
-            recognized_pages = [
-                pytesseract.image_to_string(page, lang="eng+jpn", config="--psm 6").strip()
-                for page in pages
-            ]
+            recognized_pages = []
+            alternate_pages = []
+            for page in pages:
+                recognized_pages.append(
+                    pytesseract.image_to_string(
+                        page, lang="eng+jpn", config="--psm 6"
+                    ).strip()
+                )
+                alternate_pages.append(
+                    pytesseract.image_to_string(
+                        page, lang="eng+jpn", config="--psm 11"
+                    ).strip()
+                )
             text = "\n\n".join(page for page in recognized_pages if page)
+            alternate_text = "\n\n".join(page for page in alternate_pages if page)
+            if not text:
+                text, alternate_text = alternate_text, ""
         except ImportError as error:
             return jsonify(error=f"OCR依存パッケージを読み込めません: {error}"), 503
         except (
@@ -614,9 +688,75 @@ def create_app() -> Flask:
         if not text.strip():
             return jsonify(
                 text="",
+                alternate_text="",
                 warning="文字を読み取れませんでした。明るくして、ページに近づき、正面から撮影してください。",
             )
-        return jsonify(text=text)
+        return jsonify(text=text, alternate_text=alternate_text)
+
+    @app.post("/api/gemini/csv")
+    def create_gemini_csv():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="Geminiへの依頼内容をJSONオブジェクトで送信してください。"), 400
+        photo_name = payload.get("photo")
+        ocr_text = payload.get("ocr_text")
+        alternate_ocr_text = payload.get("alternate_ocr_text", "")
+        try:
+            target = csv_path_for(payload.get("file"))
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        if not target.is_file():
+            return jsonify(error=f"先に保存済みCSVを読み込んでください: {target.name}"), 404
+        if (
+            not isinstance(photo_name, str)
+            or Path(photo_name).name != photo_name
+            or Path(photo_name).suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS
+            or not (PHOTO_DIR / photo_name).is_file()
+        ):
+            return jsonify(error="指定された写真が見つかりません。"), 400
+        if not isinstance(ocr_text, str) or not ocr_text.strip() or len(ocr_text) > 100_000:
+            return jsonify(error="OCR結果がありません、またはサイズ上限を超えています。"), 400
+        if not isinstance(alternate_ocr_text, str) or len(alternate_ocr_text) > 100_000:
+            return jsonify(error="補助OCR結果の形式が正しくありません。"), 400
+        try:
+            read_vocabulary_csv(target.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as error:
+            return jsonify(error=f"選択したCSVを読み込めません: {error}"), 400
+        try:
+            api_key = GEMINI_API_KEY_FILE.read_text(encoding="utf-8").strip()
+        except OSError as error:
+            return jsonify(
+                error=(
+                    "Gemini APIキーを読み込めません。"
+                    "Data/config/gemini_api_key.txt にAPIキーを貼り付けてください。"
+                    f" 詳細: {error}"
+                )
+            ), 400
+        if not api_key:
+            return jsonify(
+                error=(
+                    "Gemini APIキーが空です。"
+                    "Data/config/gemini_api_key.txt にAPIキーを貼り付けてください。"
+                )
+            ), 400
+        try:
+            generated_content = generate_gemini_csv(
+                api_key,
+                PHOTO_DIR / photo_name,
+                ocr_text,
+                alternate_ocr_text,
+            )
+            rows = read_vocabulary_csv(remove_csv_code_fence(generated_content))
+            if not rows:
+                raise ValueError("Geminiが語彙データを返しませんでした。")
+            if any(not row["english_word"] for row in rows):
+                raise ValueError("Geminiの出力に英単語が空の行があります。画像と出力を確認してください。")
+        except ImportError as error:
+            return jsonify(error=f"Gemini SDKを読み込めません。依存関係をインストールしてください: {error}"), 503
+        except (OSError, ValueError) as error:
+            return jsonify(error=str(error)), 502
+        content = serialize_vocabulary(rows)
+        return jsonify(content=content, rows=rows, fields=CSV_FIELDS, file=target.name)
 
     @app.get("/api/csv")
     def get_csv():
@@ -629,11 +769,14 @@ def create_app() -> Flask:
         elif request.args.get("file"):
             return jsonify(error=f"保存済みCSVが見つかりません: {path.name}"), 404
         else:
-            content = ""
             output = io.StringIO(newline="")
             csv.writer(output).writerow(CSV_FIELDS)
             content = output.getvalue()
-        return jsonify(content=content, fields=CSV_FIELDS, file=path.name)
+        try:
+            rows = read_vocabulary_csv(content)
+        except ValueError as error:
+            return jsonify(error=f"保存済みCSVを読み込めません: {error}"), 400
+        return jsonify(content=content, rows=rows, fields=CSV_FIELDS, file=path.name)
 
     @app.put("/api/csv")
     def put_csv():
@@ -695,7 +838,13 @@ def create_app() -> Flask:
             return jsonify(error=str(error)), 400
         merged_content = serialize_vocabulary(merged_rows)
         atomic_write(path, merged_content)
-        return jsonify(saved=True, file=path.name, content=merged_content, counts=counts)
+        return jsonify(
+            saved=True,
+            file=path.name,
+            content=merged_content,
+            rows=merged_rows,
+            counts=counts,
+        )
 
     @app.get("/download/csv")
     def download_csv():
@@ -736,6 +885,7 @@ def create_app() -> Flask:
             return jsonify(error="プロンプトの情報をJSONオブジェクトで送信してください。"), 400
         photo_name = payload.get("photo")
         ocr_text = payload.get("ocr_text")
+        alternate_ocr_text = payload.get("alternate_ocr_text", "")
         mapping_report = payload.get("mapping_report")
         mapped_content = payload.get("mapped_content")
         try:
@@ -751,6 +901,8 @@ def create_app() -> Flask:
             return jsonify(error="指定された写真が見つかりません。"), 400
         if not isinstance(ocr_text, str) or len(ocr_text) > 1_000_000:
             return jsonify(error="OCR結果がありません、またはサイズ上限を超えています。"), 400
+        if not isinstance(alternate_ocr_text, str) or len(alternate_ocr_text) > 1_000_000:
+            return jsonify(error="補助OCR結果の形式が正しくありません。"), 400
         if not isinstance(mapping_report, dict) or not isinstance(mapped_content, str):
             return jsonify(error="先にOCR結果をCSVへマッピングしてください。"), 400
         try:
@@ -765,7 +917,15 @@ def create_app() -> Flask:
             "```text\n"
             f"{ocr_text}\n"
             "```\n"
-            "\n## ローカル列マッピング結果\n"
+            + (
+                "\n## 補助OCR結果（別レイアウト）\n"
+                "```text\n"
+                f"{alternate_ocr_text}\n"
+                "```\n"
+                if alternate_ocr_text.strip()
+                else ""
+            )
+            + "\n## ローカル列マッピング結果\n"
             f"```json\n{json.dumps(mapping_report, ensure_ascii=False, indent=2)}\n```\n"
             "\n## マッピング済みCSV\n"
             "```csv\n"

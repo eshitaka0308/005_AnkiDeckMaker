@@ -63,16 +63,23 @@ video { display: block; width: 100%; max-height: 420px; min-height: 220px; objec
 .notice p { margin: 5px 0 0; color: #56616d; line-height: 1.6; }
 .workflow-step { margin: 18px 0; padding: 16px; border: 1px solid #e0e7ed; border-radius: 10px; background: #fcfdfe; }
 .workflow-step h3 { margin: 0 0 10px; font-size: 1rem; }
-.mapping-report { margin: 12px 0 0; padding: 12px; border-radius: 7px; color: #354b5b; background: #eef4f7; font: .88rem/1.6 ui-monospace, monospace; white-space: pre-wrap; }
 code { padding: 2px 5px; border-radius: 4px; background: #edf2f5; font-size: .9em; }
 .field-label { display: block; margin: 16px 0 7px; color: #3e5262; font-size: .9rem; font-weight: 700; }
 textarea, input, select { font: inherit; }
-.csv-editor, .ocr-editor {
+.ocr-editor {
   display: block; width: 100%; padding: 12px; border: 1px solid #cbd7df;
   border-radius: 8px; color: #20313e; background: #fbfcfd; font: .88rem/1.5 ui-monospace, monospace;
 }
-.csv-editor { min-height: 180px; }
 .ocr-editor { min-height: 130px; }
+.table-scroll { max-width: 100%; overflow-x: auto; border: 1px solid #dce4e9; border-radius: 8px; }
+.data-table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: .86rem; }
+.data-table th, .data-table td { padding: 8px 10px; border-bottom: 1px solid #e4e9ed; text-align: left; vertical-align: top; }
+.data-table th { position: sticky; top: 0; color: #344b5b; background: #eef4f7; white-space: nowrap; }
+.data-table tbody tr:last-child td { border-bottom: 0; }
+.data-table td { max-width: 360px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.data-table td input { min-width: 120px; width: 100%; padding: 7px; border: 1px solid #cbd7df; border-radius: 5px; }
+.data-table td input[aria-label="英語例文"], .data-table td input[aria-label="英語例文の和訳"] { min-width: 220px; }
+.data-table td:only-child { max-width: none; color: #697887; text-align: center; }
 .ocr-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
 .ocr-row label { font-weight: 700; }
 .ocr-row select { min-width: 200px; min-height: 40px; padding: 8px; border: 1px solid #cbd7df; border-radius: 7px; }
@@ -81,9 +88,6 @@ textarea, input, select { font: inherit; }
 .ocr-progress progress { width: min(240px, 42vw); height: 12px; accent-color: #176e78; }
 .ocr-progress .hint { grid-column: 1 / -1; margin: 0; font-weight: 400; }
 .hint { color: #697887; font-size: .86rem; line-height: 1.5; }
-.prompt-details { margin-top: 14px; padding: 12px; border: 1px solid #dce4e9; border-radius: 8px; }
-.prompt-details[hidden] { display: none; }
-.prompt-details pre { max-height: 320px; overflow: auto; white-space: pre-wrap; font: .82rem/1.5 ui-monospace, monospace; }
 .anki-layout { display: grid; grid-template-columns: minmax(220px, .7fr) minmax(0, 1.3fr); gap: 24px; }
 .preset-controls input, .preset-controls select { width: 100%; min-height: 40px; padding: 8px; border: 1px solid #cbd7df; border-radius: 7px; }
 .preset-controls .button { margin-top: 14px; }

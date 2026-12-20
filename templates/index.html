@@ -60,8 +60,8 @@
         <p>保存済みCSVを選び、OCR結果を確認してからマージします。</p>
       </div>
       <div class="notice">
-        <strong>Copilot Chatを使う場合</strong>
-        <p>表示するプロンプトには選択した画像のパス、OCR結果、列マッピング結果が含まれます。画像をチャットに貼り付けず、VS Codeからワークスペースの写真を参照します。AI APIは使用しません。</p>
+        <strong>Gemini APIを使用します</strong>
+        <p>選択した画像とローカルOCR結果をGoogle Geminiへ送信してCSVを作成します。APIキーは <code>Data/config/gemini_api_key.txt</code> に1行で貼り付けてください。APIキーをGitHubへ登録・コミットしないでください。このファイルはGit管理対象外の <code>Data/</code> 内に置きます。</p>
       </div>
       <div class="workflow-step">
         <h3>1. 保存済みCSVを選択して読み込む</h3>
@@ -72,8 +72,10 @@
           <a id="download-csv" class="button secondary" hidden>選択CSVをダウンロード</a>
         </div>
         <p id="csv-file-status" class="status" role="status"></p>
-        <label class="field-label" for="csv-content">読み込んだCSV</label>
-        <textarea id="csv-content" class="csv-editor" spellcheck="false" aria-label="読み込んだCSV" readonly></textarea>
+        <p class="field-label">読み込んだCSV（表形式）</p>
+        <div class="table-scroll">
+          <table id="csv-table" class="data-table" aria-label="読み込んだCSV"></table>
+        </div>
       </div>
       <div class="workflow-step">
         <h3>2. 写真を選択してローカルOCRを実行</h3>
@@ -89,26 +91,22 @@
         </div>
         <label class="field-label" for="ocr-content">OCR結果</label>
         <textarea id="ocr-content" class="ocr-editor" spellcheck="false" readonly></textarea>
-        <p class="hint">ローカルOCRにはTesseract本体と <code>eng</code> / <code>jpn</code> 言語データが必要です。</p>
+        <label class="field-label" for="ocr-alternate-content">補助OCR結果（別レイアウト）</label>
+        <textarea id="ocr-alternate-content" class="ocr-editor" spellcheck="false" readonly></textarea>
+        <p class="hint">主OCRと補助OCRは異なるレイアウトで認識します。番号・品詞などの読み落としを補う候補として画像と照合してください。Tesseract本体と <code>eng</code> / <code>jpn</code> 言語データが必要です。</p>
       </div>
       <div class="workflow-step">
-        <h3>3. OCR結果を保存済みCSVの列へマッピング</h3>
-        <p class="hint">CSV形式の見出しを認識できる場合に自動で列を対応付けます。通常のOCR文章など対応する見出しがない場合は、Copilotで画像とOCR結果を確認してください。</p>
-        <button id="map-ocr" class="button secondary">OCR結果をCSV列にマッピング</button>
-        <p id="mapping-status" class="status" role="status"></p>
-        <pre id="mapping-report" class="mapping-report" hidden></pre>
+        <h3>3. Geminiで画像とOCRを照合しCSVを作成</h3>
+        <p class="hint">画像を優先して読み取り、2種類のOCR結果と照合します。保存済みCSVと同じ列・順序で出力します。画像の文字が不鮮明な場合は正確さを保証できないため、必ず下の表を画像と見比べてください。</p>
+        <button id="create-gemini-csv" class="button secondary">GeminiでCSVを作成</button>
+        <p id="gemini-status" class="status" role="status"></p>
       </div>
       <div class="workflow-step">
-        <h3>4. Copilotで列対応を最適化し、OCRを修正</h3>
-        <p class="hint">プロンプトを表示し、VS Code Copilot Chatに渡してください。返されたCSVを下の欄へ貼り付けるか、必要に応じて直接修正できます。</p>
-        <button id="show-prompt" class="button secondary">Copilot用プロンプトを表示</button>
-        <details id="prompt-details" class="prompt-details" hidden>
-          <summary>今回の画像・OCR・マッピングを含むプロンプト</summary>
-          <p>VS Codeでワークスペースを開き、選択画像にアクセスできる状態で使用してください。</p>
-          <pre id="prompt-content"></pre>
-        </details>
-        <label class="field-label" for="corrected-content">マッピング・Copilot修正後のCSV（手動編集できます）</label>
-        <textarea id="corrected-content" class="csv-editor" spellcheck="false" aria-label="マッピングと修正後のCSV"></textarea>
+        <h3>4. 作成したCSVを表で確認・修正</h3>
+        <p class="hint">各セルを直接編集できます。英単語・Lesson・単語番号が正しく対応していることを確認してください。</p>
+        <div class="table-scroll">
+          <table id="generated-table" class="data-table editable-table" aria-label="Geminiが作成したCSV"></table>
+        </div>
       </div>
       <div class="workflow-step">
         <h3>5. 修正結果を保存済みCSVへマージ</h3>

@@ -8,6 +8,7 @@ const FIELD_LABELS = {
   japanese_translation: "英語例文の和訳",
   page_number: "ページ番号",
 };
+const CSV_FIELDS = Object.keys(FIELD_LABELS);
 const DEFAULT_PRESET = {
   name: "標準",
   deck_name: "New Treasure Vocabulary",
@@ -21,8 +22,6 @@ const canvas = document.querySelector("#capture-canvas");
 let cameraStream = null;
 let presets = [];
 let loadedCsvFile = "";
-let mappingReport = null;
-let mappedContent = "";
 
 async function requestJson(url, options = {}) {
   let response;
@@ -84,13 +83,71 @@ async function refreshCsvFiles() {
   }
 }
 
-function resetMapping() {
-  mappingReport = null;
-  mappedContent = "";
-  document.querySelector("#mapping-report").hidden = true;
-  document.querySelector("#prompt-details").hidden = true;
-  document.querySelector("#corrected-content").value = "";
-  setStatus("mapping-status", "");
+function renderCsvTable(tableId, rows, editable = false) {
+  const table = document.querySelector(`#${tableId}`);
+  table.replaceChildren();
+  const head = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+  for (const field of CSV_FIELDS) {
+    const header = document.createElement("th");
+    header.scope = "col";
+    header.textContent = FIELD_LABELS[field];
+    headerRow.append(header);
+  }
+  head.append(headerRow);
+  const body = document.createElement("tbody");
+  if (!rows.length) {
+    const emptyRow = document.createElement("tr");
+    const emptyCell = document.createElement("td");
+    emptyCell.colSpan = CSV_FIELDS.length;
+    emptyCell.textContent = "表示するデータがありません。";
+    emptyRow.append(emptyCell);
+    body.append(emptyRow);
+  } else {
+    for (const row of rows) {
+      const tableRow = document.createElement("tr");
+      for (const field of CSV_FIELDS) {
+        const cell = document.createElement("td");
+        if (editable) {
+          const input = document.createElement("input");
+          input.type = "text";
+          input.value = row[field] || "";
+          input.dataset.field = field;
+          input.setAttribute("aria-label", FIELD_LABELS[field]);
+          cell.append(input);
+        } else {
+          cell.textContent = row[field] || "";
+        }
+        tableRow.append(cell);
+      }
+      body.append(tableRow);
+    }
+  }
+  table.append(head, body);
+}
+
+function resetGeneratedCsv() {
+  renderCsvTable("generated-table", []);
+  setStatus("gemini-status", "");
+}
+
+function serializeRows(rows) {
+  const escapeCell = (value) => {
+    const text = String(value ?? "");
+    return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+  return [
+    CSV_FIELDS.map(escapeCell).join(","),
+    ...rows.map((row) => CSV_FIELDS.map((field) => escapeCell(row[field])).join(",")),
+  ].join("\r\n");
+}
+
+function readGeneratedRows() {
+  return [...document.querySelectorAll("#generated-table tbody tr")]
+    .filter((row) => row.querySelector("input"))
+    .map((row) => Object.fromEntries(
+      [...row.querySelectorAll("input")].map((input) => [input.dataset.field, input.value]),
+    ));
 }
 
 function selectedCsvIsLoaded() {
@@ -108,15 +165,16 @@ function selectedCsvIsLoaded() {
 
 document.querySelector("#csv-file").addEventListener("change", () => {
   loadedCsvFile = "";
-  document.querySelector("#csv-content").value = "";
+  renderCsvTable("csv-table", []);
   document.querySelector("#download-csv").hidden = true;
-  resetMapping();
+  resetGeneratedCsv();
 });
 
 document.querySelector("#ocr-photo").addEventListener("change", () => {
   document.querySelector("#ocr-content").value = "";
+  document.querySelector("#ocr-alternate-content").value = "";
   document.querySelector("#ocr-progress").hidden = true;
-  resetMapping();
+  resetGeneratedCsv();
 });
 
 document.querySelector("#load-csv").addEventListener("click", async () => {
@@ -125,12 +183,12 @@ document.querySelector("#load-csv").addEventListener("click", async () => {
   try {
     const result = await requestJson(`/api/csv?file=${encodeURIComponent(filename)}`);
     loadedCsvFile = result.file;
-    document.querySelector("#csv-content").value = result.content;
+    renderCsvTable("csv-table", result.rows);
     const download = document.querySelector("#download-csv");
     download.href = `/download/csv?file=${encodeURIComponent(result.file)}`;
     download.download = result.file;
     download.hidden = false;
-    resetMapping();
+    resetGeneratedCsv();
     setStatus("csv-file-status", `${result.file} を読み込みました。`);
     setStatus("csv-status", "");
   } catch (error) {
@@ -250,7 +308,8 @@ document.querySelector("#run-ocr").addEventListener("click", async () => {
   try {
     const result = await requestJson(`/api/ocr/${encodeURIComponent(filename)}`, { method: "POST" });
     document.querySelector("#ocr-content").value = result.text;
-    resetMapping();
+    document.querySelector("#ocr-alternate-content").value = result.alternate_text || "";
+    resetGeneratedCsv();
     currentPercent = 100;
     progressBar.value = currentPercent;
     progressText.textContent = "OCR完了（100%）";
@@ -268,79 +327,47 @@ document.querySelector("#run-ocr").addEventListener("click", async () => {
   }
 });
 
-document.querySelector("#map-ocr").addEventListener("click", async () => {
+document.querySelector("#create-gemini-csv").addEventListener("click", async () => {
   if (!selectedCsvIsLoaded()) return;
-  const ocrText = document.querySelector("#ocr-content").value;
-  if (!ocrText.trim()) return setStatus("mapping-status", "先にOCRを実行してください。", true);
-  try {
-    const result = await requestJson("/api/csv/map", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ file: loadedCsvFile, ocr_text: ocrText }),
-    });
-    mappingReport = result.report;
-    mappedContent = result.content;
-    document.querySelector("#corrected-content").value = result.content;
-    const details = [];
-    if (Object.keys(result.report.field_map).length) {
-      details.push("列対応: " + Object.entries(result.report.field_map)
-        .map(([field, source]) => `${source} → ${FIELD_LABELS[field]}`).join("、"));
-    }
-    details.push(`読み取り行: ${result.report.row_count} / マージ可能: ${result.report.mergeable_rows}`);
-    if (result.report.unmapped_headers.length) {
-      details.push(`未対応列: ${result.report.unmapped_headers.join("、")}`);
-    }
-    if (result.report.warnings.length) details.push(...result.report.warnings);
-    const reportElement = document.querySelector("#mapping-report");
-    reportElement.textContent = details.join("\n");
-    reportElement.hidden = false;
-    setStatus(
-      "mapping-status",
-      result.report.warnings.length
-        ? "自動マッピングに不足があります。プロンプトで補正してください。"
-        : "マッピングしました。内容を確認してください。",
-      result.report.warnings.length > 0,
-    );
-  } catch (error) {
-    setStatus("mapping-status", error.message, true);
-  }
-});
-
-document.querySelector("#show-prompt").addEventListener("click", async () => {
-  if (!selectedCsvIsLoaded()) return;
-  if (!mappingReport) return setStatus("mapping-status", "先にOCR結果をCSVへマッピングしてください。", true);
   const photo = document.querySelector("#ocr-photo").value;
-  if (!photo) return setStatus("mapping-status", "プロンプトに含める写真を選択してください。", true);
+  const ocrText = document.querySelector("#ocr-content").value;
+  if (!photo) return setStatus("gemini-status", "Geminiに渡す写真を選択してください。", true);
+  if (!ocrText.trim()) return setStatus("gemini-status", "先にローカルOCRを実行してください。", true);
+
+  const button = document.querySelector("#create-gemini-csv");
+  button.disabled = true;
+  setStatus("gemini-status", "画像とOCR結果をGeminiへ送信しています…");
   try {
-    const result = await requestJson("/api/prompt", {
+    const result = await requestJson("/api/gemini/csv", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         file: loadedCsvFile,
         photo,
-        ocr_text: document.querySelector("#ocr-content").value,
-        mapping_report: mappingReport,
-        mapped_content: mappedContent,
+        ocr_text: ocrText,
+        alternate_ocr_text: document.querySelector("#ocr-alternate-content").value,
       }),
     });
-    document.querySelector("#prompt-content").textContent = result.content;
-    document.querySelector("#prompt-details").hidden = false;
-    document.querySelector("#prompt-details").open = true;
+    renderCsvTable("generated-table", result.rows, true);
+    setStatus("gemini-status", `${result.rows.length}件を作成しました。画像と照合して表を確認してください。`);
   } catch (error) {
-    setStatus("mapping-status", error.message, true);
+    setStatus("gemini-status", error.message, true);
+  } finally {
+    button.disabled = false;
   }
 });
 
 document.querySelector("#merge-save-csv").addEventListener("click", async () => {
   if (!selectedCsvIsLoaded()) return;
-  const content = document.querySelector("#corrected-content").value;
+  const rows = readGeneratedRows();
+  if (!rows.length) return setStatus("csv-status", "先にGeminiでCSVを作成してください。", true);
   try {
     const result = await requestJson("/api/csv/merge", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ file: loadedCsvFile, content }),
+      body: JSON.stringify({ file: loadedCsvFile, content: serializeRows(rows) }),
     });
-    document.querySelector("#csv-content").value = result.content;
+    renderCsvTable("csv-table", result.rows);
     const { added, updated, unchanged } = result.counts;
     setStatus(
       "csv-status",

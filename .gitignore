@@ -1,4 +1,6 @@
+# Local-only data and credentials. Never commit API keys.
 Data/
+Data/config/gemini_api_key.txt
 .venv/
 __pycache__/
 *.py[cod]

@@ -1,7 +1,9 @@
 import csv
 import datetime
 import io
+import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +23,11 @@ class AppTests(unittest.TestCase):
             patch.object(app_module, "CSV_DIR", self.data_dir / "CSV"),
             patch.object(app_module, "ANKI_DIR", self.data_dir / "Anki"),
             patch.object(app_module, "CONFIG_DIR", self.data_dir / "config"),
+            patch.object(
+                app_module,
+                "GOOGLE_PHOTOS_OAUTH_CLIENT_FILE",
+                self.data_dir / "config" / "google_photos_oauth_client.json",
+            ),
             patch.object(app_module, "PRESET_FILE", self.data_dir / "config" / "anki_presets.json"),
             patch.object(
                 app_module,
@@ -31,6 +38,9 @@ class AppTests(unittest.TestCase):
         ]
         for patcher in self.path_patches:
             patcher.start()
+        app_module.GOOGLE_PHOTOS_OAUTH_STATES.clear()
+        app_module.GOOGLE_PHOTOS_TOKENS.clear()
+        app_module.GOOGLE_PHOTOS_PICKER_SESSIONS.clear()
         self.orientation_patch = patch(
             "pytesseract.image_to_osd",
             return_value={"rotate": "0"},
@@ -62,7 +72,7 @@ class AppTests(unittest.TestCase):
 
     def test_ocr_preprocesses_and_upscales_low_resolution_image(self):
         image_path = self.data_dir / "Photo" / "lesson.jpg"
-        Image.new("RGB", (100, 80), "white").save(image_path)
+        Image.new("RGB", (80, 100), "white").save(image_path)
         with patch(
             "pytesseract.image_to_string",
             side_effect=["recognized words", "alternate words"],
@@ -73,7 +83,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.json["text"], "recognized words")
         self.assertEqual(response.json["alternate_text"], "alternate words")
         image_argument = ocr.call_args.args[0]
-        self.assertEqual(image_argument.size, (1200, 960))
+        self.assertEqual(image_argument.size, (960, 1200))
         self.assertEqual(ocr.call_args_list[0].kwargs["config"], "--psm 6")
         self.assertEqual(ocr.call_args_list[1].kwargs["config"], "--psm 11")
 
@@ -154,7 +164,7 @@ class AppTests(unittest.TestCase):
         import pytesseract
 
         image_path = self.data_dir / "Photo" / "orientation-error.jpg"
-        Image.new("RGB", (100, 80), "white").save(image_path)
+        Image.new("RGB", (80, 100), "white").save(image_path)
         with (
             patch(
                 "pytesseract.image_to_osd",
@@ -173,7 +183,7 @@ class AppTests(unittest.TestCase):
 
     def test_ocr_splits_a_landscape_spread_and_keeps_page_order(self):
         image_path = self.data_dir / "Photo" / "spread.jpg"
-        Image.new("RGB", (400, 300), "white").save(image_path)
+        Image.new("RGB", (360, 300), "white").save(image_path)
         with patch(
             "pytesseract.image_to_string",
             side_effect=["left page", "left alternate", "right page", "right alternate"],
@@ -184,11 +194,40 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.json["text"], "left page\n\nright page")
         self.assertEqual(response.json["alternate_text"], "left alternate\n\nright alternate")
         self.assertEqual(ocr.call_count, 4)
-        self.assertEqual([call.args[0].size for call in ocr.call_args_list], [(800, 1200)] * 4)
+        self.assertEqual([call.args[0].size for call in ocr.call_args_list], [(720, 1200)] * 4)
+
+    def test_spread_split_avoids_a_dark_center_gutter(self):
+        import numpy as np
+        image = Image.new("RGB", (800, 500), "white")
+        from PIL import ImageDraw
+
+        ImageDraw.Draw(image).rectangle((392, 0, 407, 499), fill=(70, 70, 70))
+        split = app_module._find_gutter_split(np.asarray(image))
+
+        self.assertGreater(split, 360)
+        self.assertLess(split, 440)
+        self.assertFalse(392 <= split <= 407)
+
+    def test_preprocessing_keeps_red_ink_dark_and_suppresses_light_grid(self):
+        import numpy as np
+        from PIL import ImageDraw
+
+        image = Image.new("RGB", (300, 400), (248, 246, 246))
+        draw = ImageDraw.Draw(image)
+        for y in range(20, 400, 16):
+            draw.line((0, y, 299, y), fill=(235, 231, 231), width=1)
+        draw.line((45, 120, 255, 120), fill=(255, 0, 0), width=10)
+        draw.line((45, 190, 255, 190), fill=(0, 0, 0), width=10)
+
+        processed = np.asarray(app_module.preprocess_ocr_images(image)[0])
+
+        self.assertLess(int(np.median(processed[360, 200:700])), 80)
+        self.assertLess(int(np.median(processed[570, 200:700])), 80)
+        self.assertGreater(int(np.median(processed[450, 200:700])), 220)
 
     def test_ocr_uses_alternate_layout_when_main_layout_finds_no_text(self):
         image_path = self.data_dir / "Photo" / "alternate.jpg"
-        Image.new("RGB", (100, 80), "white").save(image_path)
+        Image.new("RGB", (80, 100), "white").save(image_path)
         with patch(
             "pytesseract.image_to_string",
             side_effect=[" \n", "alternate words"],
@@ -236,7 +275,7 @@ class AppTests(unittest.TestCase):
 
     def test_ocr_returns_warning_when_no_text_is_recognized(self):
         image_path = self.data_dir / "Photo" / "blank.jpg"
-        Image.new("RGB", (100, 80), "white").save(image_path)
+        Image.new("RGB", (80, 100), "white").save(image_path)
         with patch("pytesseract.image_to_string", return_value=" \n\n") as ocr:
             response = self.client.post("/api/ocr/blank.jpg")
 
@@ -299,24 +338,28 @@ class AppTests(unittest.TestCase):
             "apple",
         )
 
-    def test_gemini_creates_csv_from_selected_photo_and_both_ocr_results(self):
+    def test_gemini_creates_csv_from_selected_photo_without_local_ocr(self):
         photo_path = self.data_dir / "Photo" / "lesson-1.jpg"
         Image.new("RGB", (20, 20), "white").save(photo_path)
         csv_path = self.data_dir / "CSV" / "lesson-1.csv"
         csv_path.write_text(",".join(app_module.CSV_FIELDS) + "\n", encoding="utf-8")
         app_module.GEMINI_API_KEY_FILE.write_text("test-api-key\n", encoding="utf-8")
-        generated = (
-            ",".join(app_module.CSV_FIELDS)
-            + "\n1,2,apple,noun,りんご,An apple.,りんご。,10\n"
-        )
+        generated = json.dumps([{
+            "lesson": "1",
+            "word_number": "2",
+            "english_word": "apple",
+            "part_of_speech": "noun",
+            "meaning": "りんご",
+            "english_example": "An apple.",
+            "japanese_translation": "りんご。",
+            "page_number": "10",
+        }])
         with patch("app.generate_gemini_csv", return_value=generated) as generate:
             response = self.client.post(
                 "/api/gemini/csv",
                 json={
                     "file": "lesson-1.csv",
                     "photo": "lesson-1.jpg",
-                    "ocr_text": "apple りんご",
-                    "alternate_ocr_text": "apple noun",
                 },
             )
 
@@ -327,8 +370,6 @@ class AppTests(unittest.TestCase):
         generate.assert_called_once_with(
             "test-api-key",
             photo_path,
-            "apple りんご",
-            "apple noun",
             None,
         )
 
@@ -349,31 +390,64 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("Data/config/gemini_api_key.txt", response.json["error"])
 
-    def test_gemini_sdk_receives_preprocessed_photo_and_ocr_context(self):
+    def test_gemini_sdk_receives_preprocessed_photo_with_structured_output_only(self):
         photo_path = self.data_dir / "Photo" / "lesson.jpg"
         Image.new("RGB", (100, 80), "white").save(photo_path)
-        generated = ",".join(app_module.CSV_FIELDS) + "\n"
         with patch("google.genai.Client") as client_factory:
             client = client_factory.return_value
-            client.models.generate_content.return_value.text = generated
+            client.models.generate_content.return_value.text = "[]"
             result = app_module.generate_gemini_csv(
                 "test-api-key",
                 photo_path,
-                "main OCR",
-                "alternate OCR",
             )
 
-        self.assertEqual(result, generated.strip())
+        self.assertEqual(result, "[]")
         request = client.models.generate_content.call_args.kwargs
         self.assertEqual(request["model"], app_module.GEMINI_MODEL)
         self.assertEqual(request["config"].temperature, 0)
+        self.assertEqual(request["config"].response_mime_type, "application/json")
+        self.assertEqual(
+            request["config"].response_json_schema["items"]["required"],
+            app_module.CSV_FIELDS,
+        )
         self.assertEqual(
             request["config"].thinking_config.thinking_level.value.lower(),
             "low",
         )
-        self.assertIn("main OCR", request["contents"][0])
-        self.assertIn("alternate OCR", request["contents"][0])
+        self.assertNotIn("OCR", request["contents"][0])
         self.assertEqual(request["contents"][1].inline_data.mime_type, "image/jpeg")
+
+    def test_gemini_retries_503_then_uses_fallback_model(self):
+        from google.genai import errors
+
+        response = type("Response", (), {"text": "[]"})()
+        overloaded = errors.APIError(503, {"error": {"message": "busy"}})
+        with (
+            patch("google.genai.Client") as client_factory,
+            patch("app.time.sleep") as sleep,
+        ):
+            client = client_factory.return_value
+            client.models.generate_content.side_effect = [overloaded] * 3 + [response]
+            result = app_module._send_gemini_csv_request("test-api-key", "prompt", [])
+
+        self.assertEqual(result, "[]")
+        self.assertEqual(
+            [call.kwargs["model"] for call in client.models.generate_content.call_args_list],
+            [app_module.GEMINI_MODEL] * 3 + [app_module.GEMINI_FALLBACK_MODEL],
+        )
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+
+    def test_gemini_json_rows_require_exact_string_fields(self):
+        valid_row = {field: "" for field in app_module.CSV_FIELDS}
+        valid_row["english_word"] = "apple"
+
+        rows = app_module.parse_gemini_vocabulary_json(json.dumps([valid_row]))
+        self.assertEqual(rows[0]["english_word"], "apple")
+        with self.assertRaisesRegex(ValueError, "必要なCSV列"):
+            app_module.parse_gemini_vocabulary_json(json.dumps([{"english_word": "apple"}]))
+        valid_row["word_number"] = 1
+        with self.assertRaisesRegex(ValueError, "文字列以外"):
+            app_module.parse_gemini_vocabulary_json(json.dumps([valid_row]))
 
     def test_csv_list_creates_a_selectable_starter_when_directory_is_empty(self):
         response = self.client.get("/api/csv-files")
@@ -486,6 +560,7 @@ class AppTests(unittest.TestCase):
         self.assertIn("GeminiでCSVを作成".encode(), page.data)
         self.assertIn("GitHubへ登録・コミットしない".encode(), page.data)
         self.assertIn('id="csv-table"'.encode(), page.data)
+        self.assertIn('class="csv-table-scroll"'.encode(), page.data)
         self.assertIn('href="#photo-to-csv"'.encode(), page.data)
         self.assertIn('href="#csv-to-anki"'.encode(), page.data)
         self.assertIn("Anki Packageの編集".encode(), page.data)
@@ -500,6 +575,154 @@ class AppTests(unittest.TestCase):
         self.assertIn("CSVを読み込む".encode(), page.data)
         self.assertIn("絞り込みを実行".encode(), page.data)
         self.assertIn('id="apkg-filter-table"'.encode(), page.data)
+        self.assertIn("Google Photo to CSV".encode(), page.data)
+        self.assertIn('id="google-photo-consent"'.encode(), page.data)
+
+    def test_google_photos_oauth_requires_consent_and_uses_pkce(self):
+        app_module.GOOGLE_PHOTOS_OAUTH_CLIENT_FILE.write_text(
+            json.dumps({
+                "web": {
+                    "client_id": "test-client",
+                    "client_secret": "test-secret",
+                    "redirect_uris": [app_module.GOOGLE_PHOTOS_REDIRECT_URI],
+                }
+            }),
+            encoding="utf-8",
+        )
+        rejected = self.client.post("/api/google-photos/oauth/start", json={"consent": False})
+        self.assertEqual(rejected.status_code, 400)
+
+        response = self.client.post("/api/google-photos/oauth/start", json={"consent": True})
+        self.assertEqual(response.status_code, 200, response.json)
+        from urllib.parse import parse_qs, urlsplit
+
+        query = parse_qs(urlsplit(response.json["authorization_url"]).query)
+        self.assertEqual(query["client_id"], ["test-client"])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertEqual(query["redirect_uri"], [app_module.GOOGLE_PHOTOS_REDIRECT_URI])
+        self.assertIn(query["state"][0], app_module.GOOGLE_PHOTOS_OAUTH_STATES)
+        self.assertTrue(app_module.GOOGLE_PHOTOS_OAUTH_STATES[query["state"][0]]["code_verifier"])
+
+    def test_google_photos_picker_returns_selected_images_and_checks_session_owner(self):
+        google_session_id = "google-session"
+        app_module.GOOGLE_PHOTOS_TOKENS[google_session_id] = {
+            "access_token": "access-token",
+            "expires_at": time.time() + 3600,
+        }
+        with self.client.session_transaction() as browser_session:
+            browser_session["google_photos_session_id"] = google_session_id
+
+        with patch.object(
+            app_module,
+            "_google_http_json",
+            return_value={
+                "id": "picker-session",
+                "pickerUri": "https://photos.google.com/picker/test",
+                "expireTime": "2099-01-01T00:00:00Z",
+            },
+        ):
+            created = self.client.post(
+                "/api/google-photos/picker-sessions",
+                json={"consent": True},
+            )
+        self.assertEqual(created.status_code, 200, created.json)
+        self.assertEqual(created.json["session_id"], "picker-session")
+        self.assertTrue(created.json["picker_uri"].endswith("/autoclose"))
+
+        with self.client.session_transaction() as browser_session:
+            browser_session["google_photos_session_id"] = "different-owner"
+        denied = self.client.get("/api/google-photos/picker-sessions/picker-session")
+        self.assertEqual(denied.status_code, 404)
+
+        with self.client.session_transaction() as browser_session:
+            browser_session["google_photos_session_id"] = google_session_id
+        with (
+            patch.object(app_module, "_google_http_json", return_value={"mediaItemsSet": True}),
+            patch.object(
+                app_module,
+                "_google_picker_items",
+                return_value=(
+                    {"photo-1": {"filename": "lesson.jpg", "mime_type": "image/jpeg"}},
+                    2,
+                ),
+            ),
+        ):
+            polled = self.client.get("/api/google-photos/picker-sessions/picker-session")
+        self.assertEqual(polled.status_code, 200, polled.json)
+        self.assertEqual(polled.json["photos"], [{"id": "photo-1", "name": "lesson.jpg"}])
+        self.assertEqual(polled.json["skipped_videos"], 2)
+
+    def test_google_photos_generation_sends_image_bytes_and_requires_consent(self):
+        google_session_id = "google-session"
+        picker_session_id = "picker-session"
+        app_module.GOOGLE_PHOTOS_TOKENS[google_session_id] = {
+            "access_token": "access-token",
+            "expires_at": time.time() + 3600,
+        }
+        app_module.GOOGLE_PHOTOS_PICKER_SESSIONS[picker_session_id] = {
+            "owner": google_session_id,
+            "items": {
+                "photo-1": {
+                    "base_url": "https://lh3.googleusercontent.com/photo",
+                    "mime_type": "image/jpeg",
+                    "filename": "lesson.jpg",
+                }
+            },
+        }
+        app_module.CSV_FILE.write_text(
+            app_module.serialize_vocabulary([]),
+            encoding="utf-8",
+        )
+        app_module.GEMINI_API_KEY_FILE.write_text("test-api-key", encoding="utf-8")
+        with self.client.session_transaction() as browser_session:
+            browser_session["google_photos_session_id"] = google_session_id
+
+        denied = self.client.post(
+            "/api/google-photos/generate-csv",
+            json={
+                "picker_session_id": picker_session_id,
+                "photo_ids": ["photo-1"],
+                "file": app_module.CSV_FILE.name,
+            },
+        )
+        self.assertEqual(denied.status_code, 400)
+
+        generated_json = json.dumps([{
+            "lesson": "1",
+            "word_number": "1",
+            "english_word": "apple",
+            "part_of_speech": "名詞",
+            "meaning": "りんご",
+            "english_example": "An apple.",
+            "japanese_translation": "りんご。",
+            "page_number": "10",
+        }])
+        with (
+            patch.object(app_module, "_google_photos_token_for_session", return_value="access-token"),
+            patch.object(app_module, "_download_google_photo", return_value=b"image-bytes"),
+            patch.object(app_module, "_delete_google_picker_session") as delete_picker,
+            patch.object(
+                app_module,
+                "generate_gemini_csv_from_images",
+                return_value=generated_json,
+            ) as generate,
+        ):
+            response = self.client.post(
+                "/api/google-photos/generate-csv",
+                json={
+                    "consent": True,
+                    "picker_session_id": picker_session_id,
+                    "photo_ids": ["photo-1"],
+                    "file": app_module.CSV_FILE.name,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["rows"][0]["english_word"], "apple")
+        generate.assert_called_once_with("test-api-key", [(b"image-bytes", "image/jpeg")])
+        delete_picker.assert_called_once_with(picker_session_id, "access-token")
+        self.assertFalse(any((self.data_dir / "Photo").iterdir()))
+        self.assertNotIn(picker_session_id, app_module.GOOGLE_PHOTOS_PICKER_SESSIONS)
 
     def test_csv_filter_endpoint_returns_table_rows(self):
         output = io.StringIO(newline="")

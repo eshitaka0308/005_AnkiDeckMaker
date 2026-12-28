@@ -1,11 +1,14 @@
 import csv
+import base64
 from datetime import datetime
 import html
 import hashlib
 import io
 import json
+import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -15,9 +18,12 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit, quote
+from urllib.request import Request, urlopen
 
 import genanki
-from flask import Flask, Response, jsonify, render_template, request, send_file, send_from_directory
+from flask import Flask, Response, jsonify, redirect, render_template, request, send_file, send_from_directory, session
 from werkzeug.utils import secure_filename
 
 
@@ -29,9 +35,23 @@ ANKI_DIR = DATA_DIR / "Anki"
 CONFIG_DIR = DATA_DIR / "config"
 PRESET_FILE = CONFIG_DIR / "anki_presets.json"
 GEMINI_API_KEY_FILE = CONFIG_DIR / "gemini_api_key.txt"
+GOOGLE_PHOTOS_OAUTH_CLIENT_FILE = CONFIG_DIR / "google_photos_oauth_client.json"
 CSV_FILE = CSV_DIR / "vocabulary.csv"
 PROMPT_FILE = ROOT_DIR / ".github" / "prompts" / "extract-vocabulary.prompt.md"
 GEMINI_MODEL = "gemini-helium"
+GEMINI_FALLBACK_MODEL = "gemini-4-neon"
+GEMINI_RETRY_ATTEMPTS = 3
+GEMINI_RETRY_BASE_SECONDS = 1
+GOOGLE_PHOTOS_SCOPE = "https://www.googleapis.com/auth/photospicker.mediaitems.readonly"
+GOOGLE_PHOTOS_REDIRECT_URI = "http://localhost:5000/google-photos/oauth/callback"
+GOOGLE_PHOTOS_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_PHOTOS_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_PHOTOS_API_URL = "https://photospicker.googleapis.com/v1"
+GOOGLE_PHOTOS_MAX_ITEMS = 50
+GEMINI_INLINE_IMAGE_LIMIT = 15 * 1024 * 1024
+GOOGLE_PHOTOS_OAUTH_STATES: dict[str, dict[str, Any]] = {}
+GOOGLE_PHOTOS_TOKENS: dict[str, dict[str, Any]] = {}
+GOOGLE_PHOTOS_PICKER_SESSIONS: dict[str, dict[str, Any]] = {}
 
 CSV_FIELDS = [
     "lesson",
@@ -262,6 +282,44 @@ def _correct_image_orientation(image, pytesseract):
     return (image.rotate(-rotation, expand=True) if rotation else image), None
 
 
+def _find_gutter_split(rgb_image):
+    import cv2
+    import numpy as np
+
+    width = rgb_image.shape[1]
+    center = width // 2
+    radius = max(1, int(width * 0.08))
+    gray = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY)
+    ink_density = (gray < 150).mean(axis=0, dtype=np.float32)
+    smoothed_density = cv2.GaussianBlur(
+        ink_density.reshape(1, -1),
+        (0, 0),
+        sigmaX=max(1.0, width * 0.002),
+    )[0]
+    start = max(1, center - radius)
+    end = min(width - 1, center + radius)
+    candidates = np.arange(start, end + 1)
+    distance_penalty = 0.03 * np.abs(candidates - center) / radius
+    scores = smoothed_density[candidates] + distance_penalty
+    return int(candidates[np.argmin(scores)])
+
+
+def _enhance_ocr_page(page):
+    import cv2
+    import numpy as np
+
+    hsv = cv2.cvtColor(page, cv2.COLOR_RGB2HSV)
+    red_mask = cv2.bitwise_or(
+        cv2.inRange(hsv, np.array([0, 65, 35]), np.array([15, 255, 255])),
+        cv2.inRange(hsv, np.array([165, 65, 35]), np.array([180, 255, 255])),
+    )
+    gray = cv2.cvtColor(page, cv2.COLOR_RGB2GRAY)
+    green_blue_minimum = cv2.min(page[:, :, 1], page[:, :, 2])
+    red_pixels = red_mask > 0
+    gray[red_pixels] = np.minimum(gray[red_pixels], green_blue_minimum[red_pixels])
+    return gray
+
+
 def preprocess_ocr_images(image):
     import cv2
     import numpy as np
@@ -270,12 +328,12 @@ def preprocess_ocr_images(image):
     image = ImageOps.exif_transpose(image).convert("RGB")
     rgb_image = np.asarray(image)
     height, width = rgb_image.shape[:2]
-    is_spread = width / height >= 1.28
-    pages = (
-        [rgb_image[:, : width // 2], rgb_image[:, width // 2 :]]
-        if is_spread
-        else [rgb_image]
-    )
+    is_spread = width > height
+    if is_spread:
+        split = _find_gutter_split(rgb_image)
+        pages = [rgb_image[:, :split], rgb_image[:, split:]]
+    else:
+        pages = [rgb_image]
     processed_pages = []
     for page in pages:
         page_corners = _find_page_corners(page)
@@ -293,19 +351,30 @@ def preprocess_ocr_images(image):
                 ),
                 interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC,
             )
-        gray = cv2.cvtColor(page, cv2.COLOR_RGB2GRAY)
+        gray = _enhance_ocr_page(page)
         # A curved gutter makes global deskew unreliable unless the page was rectified first.
         if not is_spread or page_corners is not None:
             page = _rotate_page(page, estimate_skew_angle(gray))
-            gray = cv2.cvtColor(page, cv2.COLOR_RGB2GRAY)
+            gray = _enhance_ocr_page(page)
 
-        # Flatten uneven lighting and reduce glare contrast; clipped highlights cannot be recovered.
+        # Flatten uneven lighting before a conservative adaptive threshold suppresses page texture.
         background = cv2.GaussianBlur(
             gray,
             (0, 0),
             sigmaX=max(15.0, min(gray.shape) * 0.035),
         )
-        enhanced = cv2.divide(gray, background, scale=190)
+        flattened = cv2.divide(gray, background, scale=250)
+        block_size = min(41, min(flattened.shape) // 2 * 2 - 1)
+        block_size = max(3, block_size)
+        binary = cv2.adaptiveThreshold(
+            flattened,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            block_size,
+            9,
+        )
+        enhanced = cv2.addWeighted(flattened, 0.35, binary, 0.65, 0)
 
         if max(enhanced.shape) > 2400:
             scale = 2400 / max(enhanced.shape)
@@ -476,12 +545,9 @@ def map_ocr_to_vocabulary_csv(content: str) -> tuple[str, dict[str, Any]]:
 def generate_gemini_csv(
     api_key: str,
     photo_path: Path,
-    ocr_text: str,
-    alternate_ocr_text: str,
     additional_photo_paths: list[Path] | None = None,
 ) -> str:
-    from google import genai
-    from google.genai import errors, types
+    from google.genai import types
     from PIL import Image, UnidentifiedImageError
 
     photo_paths = [photo_path, *(additional_photo_paths or [])]
@@ -496,50 +562,395 @@ def generate_gemini_csv(
             ) from error
 
     prompt = (
-        "写真に写っている単語帳の語彙を、画像を最優先にして読み取ってください。"
-        "下の2種類のローカルOCR結果は照合用で、誤認識があれば画像に合わせて修正します。"
+        "添付された前処理済み画像だけを根拠に、写真に写っている単語帳の語彙を読み取ってください。"
         "見える語彙を印刷順にすべて出力し、読めない値は推測せず空欄にしてください。"
         "word_numberは各見出し語に対応する番号を読み、Lesson見出しやページ番号と混同しないでください。"
         "part_of_speechは日本語の品詞名にし、名/形/動/副はそれぞれ名詞/形容詞/動詞/副詞です。"
         "meaningは見出し語の意味、english_exampleとjapanese_translationは例文とその和訳、"
         "lessonとpage_numberは印刷された値です。英語の綴りと句読点を保ち、日本語の不要な空白と発音記号は除いてください。"
         "意味と例文訳を混ぜないでください。"
-        "CSV以外の説明やMarkdown囲みは一切出力しないでください。"
-        f"ヘッダーと列順は必ず次の通りです: {','.join(CSV_FIELDS)}\n"
-        f"ローカルOCR:\n{ocr_text}\n"
-        f"補助OCR:\n{alternate_ocr_text}"
+        "画面に印刷された赤字も黒字と同様に読み取ってください。"
+        "発音記号は英単語欄に含めないでください。"
+        "すべてのCSV列に対応する文字列を返し、判読できない値は空文字にしてください。"
     )
     image_parts = []
     for page in pages:
-        if max(page.size) > 1600:
-            scale = 1600 / max(page.size)
+        if max(page.size) > 2400:
+            scale = 2400 / max(page.size)
             page = page.resize(
                 (round(page.width * scale), round(page.height * scale)),
                 Image.Resampling.LANCZOS,
             )
         image_buffer = io.BytesIO()
-        page.convert("RGB").save(image_buffer, format="JPEG", quality=82, optimize=True)
+        page.convert("RGB").save(image_buffer, format="JPEG", quality=92, optimize=True)
         image_parts.append(
             types.Part.from_bytes(data=image_buffer.getvalue(), mime_type="image/jpeg")
         )
 
-    client = genai.Client(api_key=api_key)
+    return _send_gemini_csv_request(api_key, prompt, image_parts)
+
+
+def parse_gemini_vocabulary_json(content: str) -> list[dict[str, str]]:
     try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[prompt, *image_parts],
-            config=types.GenerateContentConfig(
-                temperature=0,
-                max_output_tokens=8192,
-                thinking_config=types.ThinkingConfig(thinking_level="low"),
-            ),
+        entries = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise ValueError("Geminiから有効なJSONが返されませんでした。") from error
+    if not isinstance(entries, list):
+        raise ValueError("GeminiのJSON出力は語彙行の配列ではありません。")
+
+    rows = []
+    expected_fields = set(CSV_FIELDS)
+    for row_number, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict) or set(entry) != expected_fields:
+            raise ValueError(
+                f"GeminiのJSON出力の{row_number}件目に必要なCSV列が揃っていません。"
+            )
+        if any(not isinstance(entry[field], str) for field in CSV_FIELDS):
+            raise ValueError(
+                f"GeminiのJSON出力の{row_number}件目に文字列以外の値があります。"
+            )
+        rows.append({field: entry[field].strip() for field in CSV_FIELDS})
+    return rows
+
+
+def generate_gemini_csv_from_images(
+    api_key: str,
+    images: list[tuple[bytes, str]],
+) -> str:
+    from google.genai import types
+
+    if not images:
+        raise ValueError("Geminiに渡す写真を選択してください。")
+    prompt = (
+        "添付された写真から、写真に写っている単語帳の語彙を直接読み取ってください。"
+        "見える語彙を印刷順にすべて出力し、読めない値は推測せず空欄にしてください。"
+        "word_numberは各見出し語に対応する番号を読み、Lesson見出しやページ番号と混同しないでください。"
+        "part_of_speechは日本語の品詞名にし、名/形/動/副はそれぞれ名詞/形容詞/動詞/副詞です。"
+        "meaningは見出し語の意味、english_exampleとjapanese_translationは例文とその和訳、"
+        "lessonとpage_numberは印刷された値です。英語の綴りと句読点を保ち、日本語の不要な空白と発音記号は除いてください。"
+        "意味と例文訳を混ぜないでください。"
+        "発音記号は英単語欄に含めないでください。"
+        "判読できない値は空文字にし、各行は指定されたすべての列を含めてください。"
+    )
+    image_parts = [
+        types.Part.from_bytes(data=image_data, mime_type=mime_type)
+        for image_data, mime_type in images
+    ]
+    return _send_gemini_csv_request(api_key, prompt, image_parts)
+
+
+def _send_gemini_csv_request(api_key: str, prompt: str, image_parts: list[Any]) -> str:
+    from google import genai
+    from google.genai import errors, types
+
+    client = genai.Client(api_key=api_key)
+    schema = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {field: {"type": "string"} for field in CSV_FIELDS},
+            "required": list(CSV_FIELDS),
+            "additionalProperties": False,
+        },
+    }
+    config = types.GenerateContentConfig(
+        temperature=0,
+        max_output_tokens=8192,
+        response_mime_type="application/json",
+        response_json_schema=schema,
+        thinking_config=types.ThinkingConfig(thinking_level="low"),
+    )
+    last_error = None
+    for model in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL):
+        for attempt in range(GEMINI_RETRY_ATTEMPTS):
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=[prompt, *image_parts],
+                    config=config,
+                )
+                if not response.text or not response.text.strip():
+                    raise ValueError("Geminiから構造化データが返されませんでした。")
+                return response.text.strip()
+            except errors.APIError as error:
+                safe_error = str(error).replace(api_key, "[redacted]")
+                if getattr(error, "code", None) != 503:
+                    raise ValueError(
+                        f"Gemini APIの呼び出しに失敗しました: {safe_error}"
+                    ) from error
+                last_error = error
+                if attempt + 1 < GEMINI_RETRY_ATTEMPTS:
+                    time.sleep(GEMINI_RETRY_BASE_SECONDS * (2**attempt))
+                    continue
+                if model == GEMINI_MODEL:
+                    logging.getLogger(__name__).warning(
+                        "Gemini model %s remained unavailable; trying fallback model %s.",
+                        GEMINI_MODEL,
+                        GEMINI_FALLBACK_MODEL,
+                    )
+        if last_error is None:
+            break
+    if last_error is not None:
+        safe_error = str(last_error).replace(api_key, "[redacted]")
+        raise ValueError(
+            "Geminiの主要モデルとフォールバックモデルが一時的に利用できませんでした: "
+            f"{safe_error}"
+        ) from last_error
+    raise ValueError("Geminiから構造化データを取得できませんでした。")
+
+
+def _read_google_photos_oauth_client() -> dict[str, str]:
+    try:
+        client_config = json.loads(
+            GOOGLE_PHOTOS_OAUTH_CLIENT_FILE.read_text(encoding="utf-8")
         )
-    except errors.APIError as error:
-        safe_error = str(error).replace(api_key, "[redacted]")
-        raise ValueError(f"Gemini APIの呼び出しに失敗しました: {safe_error}") from error
-    if not response.text or not response.text.strip():
-        raise ValueError("GeminiからCSVが返されませんでした。")
-    return response.text.strip()
+    except FileNotFoundError as error:
+        raise ValueError(
+            "Google Photos OAuth設定がありません。READMEの設定手順を確認してください。"
+        ) from error
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(
+            f"Google Photos OAuth設定を読み込めません: {error}"
+        ) from error
+
+    web_config = client_config.get("web") if isinstance(client_config, dict) else None
+    if not isinstance(web_config, dict):
+        raise ValueError(
+            "OAuth設定JSONにWebアプリケーションの認証情報がありません。"
+        )
+    client_id = web_config.get("client_id")
+    client_secret = web_config.get("client_secret")
+    redirect_uris = web_config.get("redirect_uris")
+    if not isinstance(client_id, str) or not client_id.strip():
+        raise ValueError("OAuth設定JSONにclient_idがありません。")
+    if not isinstance(client_secret, str) or not client_secret.strip():
+        raise ValueError("OAuth設定JSONにclient_secretがありません。")
+    if not isinstance(redirect_uris, list) or GOOGLE_PHOTOS_REDIRECT_URI not in redirect_uris:
+        raise ValueError(
+            "Google CloudのOAuthクライアントに次のリダイレクトURIを登録してください: "
+            f"{GOOGLE_PHOTOS_REDIRECT_URI}"
+        )
+    return {"client_id": client_id, "client_secret": client_secret}
+
+
+def _google_http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    access_token: str | None = None,
+    body: dict[str, Any] | None = None,
+    form: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    headers = {"Accept": "application/json"}
+    request_body = None
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        request_body = json.dumps(body).encode("utf-8")
+    elif form is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        request_body = urlencode(form).encode("utf-8")
+
+    outbound_request = Request(url, data=request_body, headers=headers, method=method)
+    try:
+        with urlopen(outbound_request, timeout=30) as response:
+            response_body = response.read(5 * 1024 * 1024 + 1)
+    except HTTPError as error:
+        response_body = error.read(4096)
+        try:
+            error_payload = json.loads(response_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            error_payload = {}
+        api_error = error_payload.get("error", {})
+        if isinstance(api_error, dict):
+            detail = api_error.get("message") or api_error.get("status")
+        else:
+            detail = error_payload.get("error_description") or api_error
+        raise ValueError(
+            f"Google Photos request failed (HTTP {error.code}): "
+            f"{detail or 'unknown error'}"
+        ) from error
+    except URLError as error:
+        raise ValueError(f"Google Photosへの接続に失敗しました: {error.reason}") from error
+    except TimeoutError as error:
+        raise ValueError("Google Photosへの接続がタイムアウトしました。") from error
+
+    if len(response_body) > 5 * 1024 * 1024:
+        raise ValueError("Google Photos APIの応答が大きすぎます。")
+    if not response_body:
+        return {}
+    try:
+        response_payload = json.loads(response_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Google Photos APIから不正なJSON応答が返されました。") from error
+    if not isinstance(response_payload, dict):
+        raise ValueError("Google Photos APIの応答形式が正しくありません。")
+    return response_payload
+
+
+def _google_photos_token_for_session() -> str:
+    session_id = session.get("google_photos_session_id")
+    if not isinstance(session_id, str):
+        raise ValueError("Google Photosに接続してください。")
+    token_data = GOOGLE_PHOTOS_TOKENS.get(session_id)
+    if not isinstance(token_data, dict):
+        raise ValueError("Google Photosの認証が切れています。再接続してください。")
+    if token_data.get("expires_at", 0) > time.time() + 60:
+        access_token = token_data.get("access_token")
+        if isinstance(access_token, str):
+            return access_token
+
+    refresh_token = token_data.get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        GOOGLE_PHOTOS_TOKENS.pop(session_id, None)
+        raise ValueError("Google Photosの認証が切れています。再接続してください。")
+
+    client = _read_google_photos_oauth_client()
+    refreshed = _google_http_json(
+        GOOGLE_PHOTOS_TOKEN_URL,
+        method="POST",
+        form={
+            "client_id": client["client_id"],
+            "client_secret": client["client_secret"],
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        },
+    )
+    access_token = refreshed.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise ValueError("Google Photosの認証を更新できませんでした。再接続してください。")
+    token_data["access_token"] = access_token
+    token_data["expires_at"] = time.time() + int(refreshed.get("expires_in", 3600))
+    return access_token
+
+
+def _google_picker_items(access_token: str, picker_session_id: str) -> tuple[dict[str, dict[str, str]], int]:
+    items_by_id = {}
+    page_token = ""
+    skipped_videos = 0
+    while True:
+        query = {"sessionId": picker_session_id, "pageSize": "100"}
+        if page_token:
+            query["pageToken"] = page_token
+        response = _google_http_json(
+            f"{GOOGLE_PHOTOS_API_URL}/mediaItems?{urlencode(query)}",
+            access_token=access_token,
+        )
+        media_items = response.get("mediaItems", [])
+        if not isinstance(media_items, list):
+            raise ValueError("Google Photosが選択画像の一覧を返しませんでした。")
+        for item in media_items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") != "PHOTO":
+                skipped_videos += 1
+                continue
+            media_file = item.get("mediaFile")
+            if not isinstance(media_file, dict):
+                continue
+            item_id = item.get("id")
+            base_url = media_file.get("baseUrl")
+            mime_type = media_file.get("mimeType")
+            if (
+                not isinstance(item_id, str)
+                or not item_id
+                or not isinstance(base_url, str)
+                or not isinstance(mime_type, str)
+                or not mime_type.startswith("image/")
+            ):
+                continue
+            items_by_id[item_id] = {
+                "base_url": base_url,
+                "mime_type": mime_type,
+                "filename": str(media_file.get("filename") or "Google Photosの写真"),
+            }
+            if len(items_by_id) > GOOGLE_PHOTOS_MAX_ITEMS:
+                raise ValueError(
+                    f"選択できる写真は最大{GOOGLE_PHOTOS_MAX_ITEMS}枚です。"
+                )
+        page_token = response.get("nextPageToken", "")
+        if not isinstance(page_token, str) or not page_token:
+            break
+    return items_by_id, skipped_videos
+
+
+def _download_google_photo(
+    photo: dict[str, str],
+    access_token: str,
+    max_bytes: int,
+) -> bytes:
+    base_url = photo["base_url"]
+    parsed_url = urlsplit(base_url)
+    if (
+        parsed_url.scheme != "https"
+        or not parsed_url.hostname
+        or not (
+            parsed_url.hostname == "googleusercontent.com"
+            or parsed_url.hostname.endswith(".googleusercontent.com")
+        )
+    ):
+        raise ValueError("Google Photosが無効な画像URLを返しました。")
+    photo_request = Request(
+        f"{base_url}=d",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    try:
+        with urlopen(photo_request, timeout=30) as response:
+            content_length = response.headers.get("Content-Length")
+            if content_length and int(content_length) > max_bytes:
+                raise ValueError(
+                    "選択画像の合計サイズがGeminiへの直接送信上限を超えています。"
+                    "写真の枚数を減らしてください。"
+                )
+            image_data = response.read(max_bytes + 1)
+    except HTTPError as error:
+        raise ValueError(
+            f"Google Photosの画像を取得できませんでした (HTTP {error.code})。"
+        ) from error
+    except URLError as error:
+        raise ValueError(
+            f"Google Photosの画像取得に失敗しました: {error.reason}"
+        ) from error
+    except TimeoutError as error:
+        raise ValueError("Google Photosの画像取得がタイムアウトしました。") from error
+    if len(image_data) > max_bytes:
+        raise ValueError(
+            "選択画像の合計サイズがGeminiへの直接送信上限を超えています。"
+            "写真の枚数を減らしてください。"
+        )
+    return image_data
+
+
+def _google_duration_milliseconds(duration: Any, default: int = 3000) -> int:
+    if not isinstance(duration, str):
+        return default
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)s", duration)
+    if not match:
+        return default
+    return max(500, int(float(match.group(1)) * 1000))
+
+
+def _google_timestamp(timestamp: Any) -> float:
+    if not isinstance(timestamp, str):
+        return time.time() + 3600
+    try:
+        return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return time.time() + 3600
+
+
+def _delete_google_picker_session(picker_session_id: str, access_token: str) -> None:
+    try:
+        _google_http_json(
+            f"{GOOGLE_PHOTOS_API_URL}/sessions/{quote(picker_session_id, safe='')}",
+            method="DELETE",
+            access_token=access_token,
+        )
+    except ValueError as error:
+        logging.getLogger(__name__).warning(
+            "Could not delete Google Photos Picker session: %s", error
+        )
 
 
 def merge_vocabulary_rows(
@@ -1172,12 +1583,132 @@ def add_vocabulary_to_apkg(
 def create_app() -> Flask:
     ensure_data_directories()
     app = Flask(__name__)
+    app.secret_key = secrets.token_bytes(32)
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["TEMPLATES_AUTO_RELOAD"] = True
     app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
 
     @app.get("/")
     def index():
         return render_template("index.html", csv_fields=CSV_FIELDS, field_labels=FIELD_LABELS)
+
+    @app.get("/api/google-photos/status")
+    def google_photos_status():
+        try:
+            _read_google_photos_oauth_client()
+            configured = True
+            config_error = ""
+        except ValueError as error:
+            configured = False
+            config_error = str(error)
+        google_session_id = session.get("google_photos_session_id")
+        token_data = GOOGLE_PHOTOS_TOKENS.get(google_session_id, {})
+        connected = bool(
+            isinstance(token_data, dict)
+            and (
+                token_data.get("expires_at", 0) > time.time()
+                or token_data.get("refresh_token")
+            )
+        )
+        return jsonify(
+            configured=configured,
+            connected=connected,
+            error=config_error,
+            notice=session.pop("google_photos_notice", ""),
+        )
+
+    @app.post("/api/google-photos/oauth/start")
+    def start_google_photos_oauth():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or payload.get("consent") is not True:
+            return jsonify(error="Google Photosの利用内容を確認して同意してください。"), 400
+        try:
+            client = _read_google_photos_oauth_client()
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+
+        google_session_id = session.get("google_photos_session_id")
+        if not isinstance(google_session_id, str):
+            google_session_id = uuid.uuid4().hex
+            session["google_photos_session_id"] = google_session_id
+
+        now = time.time()
+        for state, state_data in list(GOOGLE_PHOTOS_OAUTH_STATES.items()):
+            if state_data.get("expires_at", 0) <= now:
+                GOOGLE_PHOTOS_OAUTH_STATES.pop(state, None)
+
+        state = secrets.token_urlsafe(32)
+        code_verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+        code_challenge = base64.urlsafe_b64encode(
+            hashlib.sha256(code_verifier.encode("ascii")).digest()
+        ).decode("ascii").rstrip("=")
+        GOOGLE_PHOTOS_OAUTH_STATES[state] = {
+            "session_id": google_session_id,
+            "code_verifier": code_verifier,
+            "expires_at": now + 600,
+        }
+        authorization_parameters = {
+            'client_id': client['client_id'],
+            'redirect_uri': GOOGLE_PHOTOS_REDIRECT_URI,
+            'response_type': 'code',
+            'scope': GOOGLE_PHOTOS_SCOPE,
+            'access_type': 'offline',
+            'prompt': 'consent',
+            'state': state,
+            'code_challenge': code_challenge,
+            'code_challenge_method': 'S256',
+        }
+        authorization_url = (
+            f"{GOOGLE_PHOTOS_AUTH_URL}?{urlencode(authorization_parameters)}"
+        )
+        return jsonify(authorization_url=authorization_url)
+
+    @app.get("/google-photos/oauth/callback")
+    def google_photos_oauth_callback():
+        state = request.args.get("state", "")
+        state_data = GOOGLE_PHOTOS_OAUTH_STATES.pop(state, None)
+        if not isinstance(state_data, dict) or state_data.get("expires_at", 0) <= time.time():
+            return jsonify(error="Google認証の状態が無効、または期限切れです。もう一度お試しください。"), 400
+        if request.args.get("error"):
+            session["google_photos_notice"] = "Google Photosへの接続がキャンセルされました。"
+            return redirect("/")
+        code = request.args.get("code")
+        if not code:
+            return jsonify(error="Google OAuthから認証コードが返されませんでした。"), 400
+        try:
+            client = _read_google_photos_oauth_client()
+            token_response = _google_http_json(
+                GOOGLE_PHOTOS_TOKEN_URL,
+                method="POST",
+                form={
+                    "client_id": client["client_id"],
+                    "client_secret": client["client_secret"],
+                    "code": code,
+                    "code_verifier": state_data["code_verifier"],
+                    "grant_type": "authorization_code",
+                    "redirect_uri": GOOGLE_PHOTOS_REDIRECT_URI,
+                },
+            )
+            access_token = token_response.get("access_token")
+            if not isinstance(access_token, str) or not access_token:
+                raise ValueError("Google OAuthからアクセストークンが返されませんでした。")
+            scopes = token_response.get("scope", GOOGLE_PHOTOS_SCOPE).split()
+            if GOOGLE_PHOTOS_SCOPE not in scopes:
+                raise ValueError("Google Photos Picker APIへの権限が許可されませんでした。")
+        except (KeyError, ValueError) as error:
+            session["google_photos_notice"] = str(error)
+            return redirect("/")
+
+        google_session_id = state_data["session_id"]
+        session["google_photos_session_id"] = google_session_id
+        GOOGLE_PHOTOS_TOKENS[google_session_id] = {
+            "access_token": access_token,
+            "refresh_token": token_response.get("refresh_token", ""),
+            "expires_at": time.time() + int(token_response.get("expires_in", 3600)),
+        }
+        session["google_photos_notice"] = "Google Photosに接続しました。写真を選択してください。"
+        return redirect("/")
 
     @app.get("/api/photos")
     def list_photos():
@@ -1203,6 +1734,116 @@ def create_app() -> Flask:
             atomic_write(CSV_FILE, serialize_vocabulary([]))
             files = [CSV_FILE.name]
         return jsonify(files=files, default=CSV_FILE.name if CSV_FILE.name in files else "")
+
+    @app.post("/api/google-photos/picker-sessions")
+    def create_google_photos_picker_session():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or payload.get("consent") is not True:
+            return jsonify(error="Google Photosの利用内容を確認して同意してください。"), 400
+        google_session_id = session.get("google_photos_session_id")
+        if not isinstance(google_session_id, str) or google_session_id not in GOOGLE_PHOTOS_TOKENS:
+            return jsonify(error="先にGoogle Photosへ接続してください。"), 401
+        try:
+            access_token = _google_photos_token_for_session()
+        except ValueError as error:
+            return jsonify(error=str(error)), 401
+
+        try:
+            picker_session = _google_http_json(
+                f"{GOOGLE_PHOTOS_API_URL}/sessions",
+                method="POST",
+                access_token=access_token,
+                body={
+                    "pickingConfig": {
+                        "maxItemCount": str(GOOGLE_PHOTOS_MAX_ITEMS),
+                    }
+                },
+            )
+        except ValueError as error:
+            return jsonify(error=str(error)), 502
+
+        picker_session_id = picker_session.get("id")
+        picker_uri = picker_session.get("pickerUri")
+        if not isinstance(picker_session_id, str) or not isinstance(picker_uri, str):
+            return jsonify(error="Google Photos Pickerから選択セッションが返されませんでした。"), 502
+        for existing_id, record in list(GOOGLE_PHOTOS_PICKER_SESSIONS.items()):
+            if record.get("expires_at", 0) <= time.time():
+                GOOGLE_PHOTOS_PICKER_SESSIONS.pop(existing_id, None)
+        GOOGLE_PHOTOS_PICKER_SESSIONS[picker_session_id] = {
+            "owner": google_session_id,
+            "expires_at": _google_timestamp(picker_session.get("expireTime")),
+            "items": None,
+            "skipped_videos": 0,
+        }
+        return jsonify(
+            session_id=picker_session_id,
+            picker_uri=f"{picker_uri.rstrip('/')}/autoclose",
+        )
+
+    @app.get("/api/google-photos/picker-sessions/<picker_session_id>")
+    def poll_google_photos_picker_session(picker_session_id: str):
+        google_session_id = session.get("google_photos_session_id")
+        record = GOOGLE_PHOTOS_PICKER_SESSIONS.get(picker_session_id)
+        if (
+            not isinstance(google_session_id, str)
+            or not isinstance(record, dict)
+            or record.get("owner") != google_session_id
+        ):
+            return jsonify(error="Google Photosの選択セッションが見つかりません。"), 404
+        try:
+            access_token = _google_photos_token_for_session()
+            picker_session = _google_http_json(
+                f"{GOOGLE_PHOTOS_API_URL}/sessions/{quote(picker_session_id, safe='')}",
+                access_token=access_token,
+            )
+            if picker_session.get("mediaItemsSet") is not True:
+                polling_config = picker_session.get("pollingConfig", {})
+                interval = (
+                    polling_config.get("pollInterval")
+                    if isinstance(polling_config, dict)
+                    else None
+                )
+                return jsonify(
+                    ready=False,
+                    poll_interval_ms=_google_duration_milliseconds(interval),
+                )
+            if record.get("items") is None:
+                items, skipped_videos = _google_picker_items(
+                    access_token, picker_session_id
+                )
+                record["items"] = items
+                record["skipped_videos"] = skipped_videos
+        except ValueError as error:
+            return jsonify(error=str(error)), 502
+
+        photos = [
+            {"id": item_id, "name": item["filename"]}
+            for item_id, item in record["items"].items()
+        ]
+        return jsonify(
+            ready=True,
+            photos=photos,
+            skipped_videos=record["skipped_videos"],
+        )
+
+    @app.delete("/api/google-photos/picker-sessions/<picker_session_id>")
+    def cancel_google_photos_picker_session(picker_session_id: str):
+        google_session_id = session.get("google_photos_session_id")
+        record = GOOGLE_PHOTOS_PICKER_SESSIONS.get(picker_session_id)
+        if (
+            not isinstance(google_session_id, str)
+            or not isinstance(record, dict)
+            or record.get("owner") != google_session_id
+        ):
+            return jsonify(error="Google Photosの選択セッションが見つかりません。"), 404
+        try:
+            access_token = _google_photos_token_for_session()
+        except ValueError as error:
+            GOOGLE_PHOTOS_PICKER_SESSIONS.pop(picker_session_id, None)
+            return jsonify(error=str(error)), 401
+        _delete_google_picker_session(picker_session_id, access_token)
+        GOOGLE_PHOTOS_PICKER_SESSIONS.pop(picker_session_id, None)
+        return jsonify(cancelled=True)
 
     @app.post("/api/photos")
     def save_photo():
@@ -1437,8 +2078,6 @@ def create_app() -> Flask:
             photo_names = [payload.get("photo")] if payload.get("photo") else []
         if not isinstance(photo_names, list) or not photo_names:
             return jsonify(error="Geminiに渡す写真を選択してください。"), 400
-        ocr_text = payload.get("ocr_text")
-        alternate_ocr_text = payload.get("alternate_ocr_text", "")
         try:
             target = csv_path_for(payload.get("file"))
         except ValueError as error:
@@ -1455,10 +2094,6 @@ def create_app() -> Flask:
             ):
                 return jsonify(error=f"指定された写真が見つかりません: {photo_name}"), 400
             photo_paths.append(PHOTO_DIR / photo_name)
-        if not isinstance(ocr_text, str) or not ocr_text.strip() or len(ocr_text) > 100_000:
-            return jsonify(error="OCR結果がありません、またはサイズ上限を超えています。"), 400
-        if not isinstance(alternate_ocr_text, str) or len(alternate_ocr_text) > 100_000:
-            return jsonify(error="補助OCR結果の形式が正しくありません。"), 400
         try:
             read_vocabulary_csv(target.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as error:
@@ -1484,11 +2119,9 @@ def create_app() -> Flask:
             generated_content = generate_gemini_csv(
                 api_key,
                 photo_paths[0],
-                ocr_text,
-                alternate_ocr_text,
                 photo_paths[1:] or None,
             )
-            rows = read_vocabulary_csv(remove_csv_code_fence(generated_content))
+            rows = parse_gemini_vocabulary_json(generated_content)
             if not rows:
                 raise ValueError("Geminiが語彙データを返しませんでした。")
             if any(not row["english_word"] for row in rows):
@@ -1497,6 +2130,94 @@ def create_app() -> Flask:
             return jsonify(error=f"Gemini SDKを読み込めません。依存関係をインストールしてください: {error}"), 503
         except (OSError, ValueError) as error:
             return jsonify(error=str(error)), 502
+        content = serialize_vocabulary(rows)
+        return jsonify(content=content, rows=rows, fields=CSV_FIELDS, file=target.name)
+
+    @app.post("/api/google-photos/generate-csv")
+    def create_google_photos_csv():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or payload.get("consent") is not True:
+            return jsonify(error="選択画像をGeminiへ送信することに同意してください。"), 400
+        picker_session_id = payload.get("picker_session_id")
+        photo_ids = payload.get("photo_ids")
+        if not isinstance(picker_session_id, str) or not isinstance(photo_ids, list) or not photo_ids:
+            return jsonify(error="Google Photosから送信する写真を選択してください。"), 400
+        if (
+            len(photo_ids) > GOOGLE_PHOTOS_MAX_ITEMS
+            or any(not isinstance(photo_id, str) or not photo_id for photo_id in photo_ids)
+        ):
+            return jsonify(error=f"写真は最大{GOOGLE_PHOTOS_MAX_ITEMS}枚まで選択できます。"), 400
+
+        google_session_id = session.get("google_photos_session_id")
+        picker_record = GOOGLE_PHOTOS_PICKER_SESSIONS.get(picker_session_id)
+        if (
+            not isinstance(google_session_id, str)
+            or not isinstance(picker_record, dict)
+            or picker_record.get("owner") != google_session_id
+        ):
+            return jsonify(error="Google Photosの選択セッションが見つかりません。再度写真を選択してください。"), 404
+        picked_items = picker_record.get("items")
+        if not isinstance(picked_items, dict):
+            return jsonify(error="Google Photosの写真選択が完了していません。"), 409
+        if any(photo_id not in picked_items for photo_id in photo_ids):
+            return jsonify(error="送信対象にこの選択セッションの写真が含まれていません。"), 400
+
+        try:
+            target = csv_path_for(payload.get("file"))
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        if not target.is_file():
+            return jsonify(error=f"先に保存済みCSVを読み込んでください: {target.name}"), 404
+        try:
+            read_vocabulary_csv(target.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as error:
+            return jsonify(error=f"選択したCSVを読み込めません: {error}"), 400
+        try:
+            api_key = GEMINI_API_KEY_FILE.read_text(encoding="utf-8").strip()
+        except OSError as error:
+            return jsonify(
+                error=(
+                    "Gemini APIキーを読み込めません。"
+                    "Data/config/gemini_api_key.txt にAPIキーを貼り付けてください。"
+                    f" 詳細: {error}"
+                )
+            ), 400
+        if not api_key:
+            return jsonify(
+                error=(
+                    "Gemini APIキーが空です。"
+                    "Data/config/gemini_api_key.txt にAPIキーを貼り付けてください。"
+                )
+            ), 400
+
+        access_token = ""
+        try:
+            access_token = _google_photos_token_for_session()
+            images = []
+            remaining_bytes = GEMINI_INLINE_IMAGE_LIMIT
+            for photo_id in photo_ids:
+                photo = picked_items[photo_id]
+                image_data = _download_google_photo(photo, access_token, remaining_bytes)
+                if not image_data:
+                    raise ValueError(f"{photo['filename']}の画像データが空です。")
+                remaining_bytes -= len(image_data)
+                images.append((image_data, photo["mime_type"]))
+
+            generated_content = generate_gemini_csv_from_images(api_key, images)
+            rows = parse_gemini_vocabulary_json(generated_content)
+            if not rows:
+                raise ValueError("Geminiが語彙データを返しませんでした。")
+            if any(not row["english_word"] for row in rows):
+                raise ValueError("Geminiの出力に英単語が空の行があります。画像と出力を確認してください。")
+        except ImportError as error:
+            return jsonify(error=f"Gemini SDKを読み込めません。依存関係をインストールしてください: {error}"), 503
+        except (OSError, ValueError) as error:
+            return jsonify(error=str(error)), 502
+        finally:
+            if access_token:
+                _delete_google_picker_session(picker_session_id, access_token)
+            GOOGLE_PHOTOS_PICKER_SESSIONS.pop(picker_session_id, None)
+
         content = serialize_vocabulary(rows)
         return jsonify(content=content, rows=rows, fields=CSV_FIELDS, file=target.name)
 

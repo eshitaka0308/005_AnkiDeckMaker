@@ -19,6 +19,10 @@ const DEFAULT_PRESET = {
 
 let presets = [];
 let loadedCsvFile = "";
+let googleLoadedCsvFile = "";
+let googlePickerSessionId = "";
+let googlePhotosConfigured = false;
+let googlePhotosConnected = false;
 let loadedApkgFile = "";
 let apkgDeckNames = [];
 let loadedAddApkgFile = "";
@@ -91,6 +95,32 @@ async function refreshCsvFiles() {
   }
 }
 
+async function refreshGoogleCsvFiles() {
+  const result = await requestJson("/api/csv-files");
+  const select = document.querySelector("#google-csv-file");
+  select.replaceChildren(new Option("CSVを選択", ""));
+  result.files.forEach((filename) => select.add(new Option(filename, filename)));
+  if (result.default) select.value = result.default;
+  else if (result.files.length) select.value = result.files[0];
+}
+
+async function refreshGooglePhotosStatus() {
+  const result = await requestJson("/api/google-photos/status");
+  googlePhotosConfigured = result.configured;
+  googlePhotosConnected = result.connected;
+  document.querySelector("#google-photo-authorize").textContent =
+    googlePhotosConnected ? "Google Photosに再接続" : "Google Photosに接続";
+  setStatus(
+    "google-photo-connection-status",
+    result.error || (googlePhotosConnected
+      ? "Google Photosに接続済みです。"
+      : "Google Photosへ接続してください。"),
+    !googlePhotosConfigured,
+  );
+  updateGooglePhotoControls();
+  if (result.notice) setStatus("google-photo-status", result.notice);
+}
+
 async function refreshAddCsvFiles() {
   const result = await requestJson("/api/csv-files");
   const select = document.querySelector("#apkg-add-csv-file");
@@ -103,6 +133,43 @@ async function refreshAddCsvFiles() {
 
 function renderCsvTable(tableId, rows, editable = false) {
   const table = document.querySelector(`#${tableId}`);
+  if (tableId === "csv-table" || tableId === "google-csv-table") {
+    renderLessonGroups(table, rows);
+    return;
+  }
+  renderCsvTableContents(table, rows, editable);
+}
+
+function renderLessonGroups(container, rows) {
+  container.replaceChildren();
+  if (!rows.length) {
+    const table = document.createElement("table");
+    table.className = "data-table";
+    renderCsvTableContents(table, rows);
+    container.append(table);
+    return;
+  }
+
+  const groups = new Map();
+  for (const row of rows) {
+    const lesson = String(row.lesson || "").trim() || "未設定";
+    if (!groups.has(lesson)) groups.set(lesson, []);
+    groups.get(lesson).push(row);
+  }
+  for (const [lesson, lessonRows] of groups) {
+    const group = document.createElement("details");
+    group.className = "csv-lesson-group";
+    const summary = document.createElement("summary");
+    summary.textContent = `Lesson: ${lesson}（${lessonRows.length}語）`;
+    const table = document.createElement("table");
+    table.className = "data-table";
+    renderCsvTableContents(table, lessonRows);
+    group.append(summary, table);
+    container.append(group);
+  }
+}
+
+function renderCsvTableContents(table, rows, editable = false) {
   table.replaceChildren();
   const head = document.createElement("thead");
   const headerRow = document.createElement("tr");
@@ -160,12 +227,61 @@ function serializeRows(rows) {
   ].join("\r\n");
 }
 
-function readGeneratedRows() {
-  return [...document.querySelectorAll("#generated-table tbody tr")]
+function readGeneratedRows(tableId = "generated-table") {
+  return [...document.querySelectorAll(`#${tableId} tbody tr`)]
     .filter((row) => row.querySelector("input"))
     .map((row) => Object.fromEntries(
       [...row.querySelectorAll("input")].map((input) => [input.dataset.field, input.value]),
     ));
+}
+
+function resetGoogleGeneratedCsv() {
+  renderCsvTable("google-generated-table", []);
+  setStatus("google-csv-status", "");
+}
+
+function updateGooglePhotoControls() {
+  const consentGiven = document.querySelector("#google-photo-consent").checked;
+  document.querySelector("#google-photo-authorize").disabled =
+    !googlePhotosConfigured || !consentGiven;
+  document.querySelector("#google-photo-pick").disabled =
+    !googlePhotosConfigured || !googlePhotosConnected || !consentGiven;
+  const selectedFile = document.querySelector("#google-csv-file").value;
+  const selectedPhotoCount = document.querySelectorAll("#google-picked-photos input:checked").length;
+  document.querySelector("#google-photo-clear").disabled = !googlePickerSessionId;
+  document.querySelector("#google-generate-csv").disabled =
+    !googlePickerSessionId ||
+    !selectedPhotoCount ||
+    !consentGiven ||
+    !googleLoadedCsvFile ||
+    selectedFile !== googleLoadedCsvFile;
+}
+
+function renderGooglePickedPhotos(photos) {
+  const container = document.querySelector("#google-picked-photos");
+  container.replaceChildren();
+  if (!photos.length) {
+    container.textContent = "Google Photosから写真が選択されていません。";
+    updateGooglePhotoControls();
+    return;
+  }
+  photos.forEach((photo) => {
+    const row = document.createElement("label");
+    row.className = "google-picked-photo-row";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = true;
+    checkbox.value = photo.id;
+    checkbox.addEventListener("change", () => {
+      resetGoogleGeneratedCsv();
+      updateGooglePhotoControls();
+    });
+    const filename = document.createElement("span");
+    filename.textContent = photo.name;
+    row.append(checkbox, filename);
+    container.append(row);
+  });
+  updateGooglePhotoControls();
 }
 
 function selectedCsvIsLoaded() {
@@ -293,13 +409,11 @@ document.querySelector("#run-ocr").addEventListener("click", async () => {
 document.querySelector("#create-gemini-csv").addEventListener("click", async () => {
   if (!selectedCsvIsLoaded()) return;
   const photos = [...document.querySelectorAll("#ocr-photo-list input:checked")].map((input) => input.value);
-  const ocrText = document.querySelector("#ocr-content").value;
   if (!photos.length) return setStatus("gemini-status", "Geminiに渡す写真を選択してください。", true);
-  if (!ocrText.trim()) return setStatus("gemini-status", "先にローカルOCRを実行してください。", true);
 
   const button = document.querySelector("#create-gemini-csv");
   button.disabled = true;
-  setStatus("gemini-status", "画像とOCR結果をGeminiへ送信しています…");
+  setStatus("gemini-status", "前処理した画像をGeminiへ送信しています…");
   try {
     const result = await requestJson("/api/gemini/csv", {
       method: "POST",
@@ -307,8 +421,6 @@ document.querySelector("#create-gemini-csv").addEventListener("click", async () 
       body: JSON.stringify({
         file: loadedCsvFile,
         photos,
-        ocr_text: ocrText,
-        alternate_ocr_text: document.querySelector("#ocr-alternate-content").value,
       }),
     });
     renderCsvTable("generated-table", result.rows, true);
@@ -338,6 +450,212 @@ document.querySelector("#merge-save-csv").addEventListener("click", async () => 
     );
   } catch (error) {
     setStatus("csv-status", error.message, true);
+  }
+});
+
+function selectedGoogleCsvIsLoaded() {
+  const selectedFile = document.querySelector("#google-csv-file").value;
+  if (!selectedFile) {
+    setStatus("google-csv-status", "保存済みCSVを選択してください。", true);
+    return false;
+  }
+  if (selectedFile !== googleLoadedCsvFile) {
+    setStatus("google-csv-status", "選択したCSVの「読み込む」ボタンを押してください。", true);
+    return false;
+  }
+  return true;
+}
+
+function resetGooglePhotoSelection() {
+  googlePickerSessionId = "";
+  renderGooglePickedPhotos([]);
+  resetGoogleGeneratedCsv();
+  updateGooglePhotoControls();
+}
+
+async function clearGooglePhotoSelection() {
+  if (!googlePickerSessionId) return;
+  const sessionId = googlePickerSessionId;
+  await requestJson(`/api/google-photos/picker-sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+  resetGooglePhotoSelection();
+}
+
+document.querySelector("#google-photo-consent").addEventListener("change", () => {
+  updateGooglePhotoControls();
+});
+
+document.querySelector("#google-photo-authorize").addEventListener("click", async () => {
+  const button = document.querySelector("#google-photo-authorize");
+  button.disabled = true;
+  try {
+    const result = await requestJson("/api/google-photos/oauth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ consent: true }),
+    });
+    window.location.assign(result.authorization_url);
+  } catch (error) {
+    setStatus("google-photo-connection-status", error.message, true);
+    updateGooglePhotoControls();
+  }
+});
+
+document.querySelector("#google-photo-pick").addEventListener("click", async () => {
+  const pickerWindow = window.open("about:blank", "_blank");
+  if (!pickerWindow) {
+    setStatus("google-photo-status", "Pickerを開けませんでした。ポップアップを許可してください。", true);
+    return;
+  }
+
+  const button = document.querySelector("#google-photo-pick");
+  button.disabled = true;
+  let pickerSessionId = "";
+  let selectionCompleted = false;
+  try {
+    if (googlePickerSessionId) await clearGooglePhotoSelection();
+    const created = await requestJson("/api/google-photos/picker-sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ consent: true }),
+    });
+    pickerSessionId = created.session_id;
+    googlePickerSessionId = created.session_id;
+    pickerWindow.location.href = created.picker_uri;
+    setStatus("google-photo-status", "別タブで写真を選択し、Pickerの完了ボタンを押してください。");
+
+    const deadline = Date.now() + 10 * 60 * 1000;
+    let pollDelay = 3000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, pollDelay));
+      const state = await requestJson(
+        `/api/google-photos/picker-sessions/${encodeURIComponent(pickerSessionId)}`,
+      );
+      pollDelay = state.poll_interval_ms || 3000;
+      if (!state.ready) continue;
+
+      const photos = state.photos || [];
+      renderGooglePickedPhotos(photos);
+      if (!photos.length) {
+        await clearGooglePhotoSelection();
+        setStatus("google-photo-status", "Pickerで写真が選択されませんでした。", true);
+        selectionCompleted = true;
+        return;
+      }
+
+      selectionCompleted = true;
+      const skipped = state.skipped_videos || 0;
+      setStatus(
+        "google-photo-status",
+        `${photos.length}枚の写真を選択しました。${skipped ? ` 動画など${skipped}件は対象外です。` : ""}`,
+      );
+      return;
+    }
+    throw new Error("写真選択がタイムアウトしました。Pickerを閉じて、もう一度お試しください。");
+  } catch (error) {
+    if (!pickerWindow.closed) pickerWindow.close();
+    setStatus("google-photo-status", error.message, true);
+  } finally {
+    if (!selectionCompleted && pickerSessionId) {
+      try {
+        await clearGooglePhotoSelection();
+      } catch (error) {
+        console.warn("Google Photos Picker session cleanup failed:", error);
+      }
+    }
+    button.disabled = false;
+    updateGooglePhotoControls();
+  }
+});
+
+document.querySelector("#google-photo-clear").addEventListener("click", async () => {
+  const button = document.querySelector("#google-photo-clear");
+  button.disabled = true;
+  try {
+    await clearGooglePhotoSelection();
+    setStatus("google-photo-status", "Google Photosの選択を解除しました。");
+  } catch (error) {
+    setStatus("google-photo-status", error.message, true);
+    updateGooglePhotoControls();
+  }
+});
+
+document.querySelector("#google-csv-file").addEventListener("change", () => {
+  googleLoadedCsvFile = "";
+  document.querySelector("#google-download-csv").hidden = true;
+  renderCsvTable("google-csv-table", []);
+  resetGoogleGeneratedCsv();
+  updateGooglePhotoControls();
+});
+
+document.querySelector("#google-load-csv").addEventListener("click", async () => {
+  const filename = document.querySelector("#google-csv-file").value;
+  if (!filename) return setStatus("google-csv-status", "読み込むCSVを選択してください。", true);
+  try {
+    const result = await requestJson(`/api/csv?file=${encodeURIComponent(filename)}`);
+    googleLoadedCsvFile = result.file;
+    renderCsvTable("google-csv-table", result.rows);
+    const download = document.querySelector("#google-download-csv");
+    download.href = `/download/csv?file=${encodeURIComponent(result.file)}`;
+    download.download = result.file;
+    download.hidden = false;
+    resetGoogleGeneratedCsv();
+    setStatus("google-csv-status", `${result.file} を読み込みました。`);
+    updateGooglePhotoControls();
+  } catch (error) {
+    setStatus("google-csv-status", error.message, true);
+  }
+});
+
+document.querySelector("#google-generate-csv").addEventListener("click", async () => {
+  if (!selectedGoogleCsvIsLoaded()) return;
+  const photoIds = [...document.querySelectorAll("#google-picked-photos input:checked")]
+    .map((input) => input.value);
+  if (!photoIds.length) return setStatus("google-csv-status", "Geminiに渡す写真を選択してください。", true);
+  const button = document.querySelector("#google-generate-csv");
+  button.disabled = true;
+  setStatus("google-csv-status", "Google Photosから画像を取得し、GeminiでCSVを作成しています。");
+  try {
+    const result = await requestJson("/api/google-photos/generate-csv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        consent: true,
+        picker_session_id: googlePickerSessionId,
+        photo_ids: photoIds,
+        file: googleLoadedCsvFile,
+      }),
+    });
+    renderCsvTable("google-generated-table", result.rows, true);
+    setStatus("google-csv-status", `CSVを作成しました（${result.rows.length}件）。内容を確認してください。`);
+    resetGooglePhotoSelection();
+  } catch (error) {
+    setStatus("google-csv-status", error.message, true);
+  } finally {
+    button.disabled = false;
+    updateGooglePhotoControls();
+  }
+});
+
+document.querySelector("#google-merge-save-csv").addEventListener("click", async () => {
+  if (!selectedGoogleCsvIsLoaded()) return;
+  const rows = readGeneratedRows("google-generated-table");
+  if (!rows.length) return setStatus("google-csv-status", "先にGeminiでCSVを作成してください。", true);
+  try {
+    const result = await requestJson("/api/csv/merge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file: googleLoadedCsvFile, content: serializeRows(rows) }),
+    });
+    renderCsvTable("google-csv-table", result.rows);
+    const { added, updated, unchanged } = result.counts;
+    setStatus(
+      "google-csv-status",
+      `${result.file} を保存しました（新規 ${added} 件・更新 ${updated} 件・変更なし ${unchanged} 件）。`,
+    );
+  } catch (error) {
+    setStatus("google-csv-status", error.message, true);
   }
 });
 
@@ -859,6 +1177,8 @@ async function initialize() {
   await Promise.all([
     refreshPhotos(),
     refreshCsvFiles(),
+    refreshGoogleCsvFiles(),
+    refreshGooglePhotosStatus(),
     refreshAddCsvFiles(),
     refreshApkgFiles(),
     loadPresets(),
@@ -868,6 +1188,8 @@ async function initialize() {
 initialize().catch((error) => {
   setStatus("photo-status", error.message, true);
   setStatus("csv-file-status", error.message, true);
+  setStatus("google-csv-file-status", error.message, true);
+  setStatus("google-photo-connection-status", error.message, true);
   setStatus("apkg-status", error.message, true);
   setStatus("apkg-add-status", error.message, true);
 });

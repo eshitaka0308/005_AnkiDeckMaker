@@ -134,6 +134,12 @@ textarea, input, select { font: inherit; }
 }
 .ocr-editor { min-height: 130px; }
 .table-scroll { max-width: 100%; overflow-x: auto; border: 1px solid #dce4e9; border-radius: 8px; }
+.csv-table-scroll { max-height: 420px; overflow: auto; border: 1px solid #dce4e9; border-radius: 8px; }
+.csv-lesson-group { border-bottom: 1px solid #dce4e9; }
+.csv-lesson-group:last-child { border-bottom: 0; }
+.csv-lesson-group summary { padding: 10px 12px; color: #344b5b; background: #f5f8fa; cursor: pointer; font-weight: 700; }
+.csv-lesson-group[open] summary { border-bottom: 1px solid #e4e9ed; }
+.csv-lesson-group .data-table { width: max-content; }
 .data-table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: .86rem; }
 .data-table th, .data-table td { padding: 8px 10px; border-bottom: 1px solid #e4e9ed; text-align: left; vertical-align: top; }
 .data-table th { position: sticky; top: 0; color: #344b5b; background: #eef4f7; white-space: nowrap; }
@@ -150,6 +156,11 @@ textarea, input, select { font: inherit; }
 .ocr-photo-row input { margin: 0; }
 .ocr-photo-row label { color: #697887; font-size: .82rem; }
 .ocr-photo-row a { color: #176e78; overflow-wrap: anywhere; }
+.google-photo-consent { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; color: #344b5b; }
+.google-photo-consent input { flex: 0 0 auto; margin-top: 4px; }
+.google-picked-photos { display: grid; max-height: 220px; gap: 6px; overflow: auto; border: 1px solid #dce4e9; border-radius: 8px; padding: 8px; }
+.google-picked-photo-row { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.google-picked-photo-row input { flex: 0 0 auto; margin: 0; }
 .ocr-progress { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 14px; margin: 12px 0 4px; color: #176e78; font-size: .9rem; font-weight: 700; }
 .ocr-progress[hidden] { display: none; }
 .ocr-progress progress { width: min(240px, 42vw); height: 12px; accent-color: #176e78; }

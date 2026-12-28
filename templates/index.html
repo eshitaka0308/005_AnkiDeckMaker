@@ -17,6 +17,7 @@
   </header>
   <nav class="page-nav" aria-label="ページ内ナビゲーション">
     <a href="#photo-to-csv">Photo to CSV</a>
+    <a href="#google-photo-to-csv">Google Photo to CSV</a>
     <a href="#csv-to-anki">CSV to Anki</a>
   </nav>
 
@@ -25,11 +26,11 @@
     <section class="panel">
       <div class="section-heading">
         <div><p class="step">02 / CSV</p><h2>単語を読み取り、CSVを作成</h2></div>
-        <p>保存済みCSVを選び、OCR結果を確認してからマージします。</p>
+        <p>保存済みCSVを選び、画像から語彙を読み取って結果をマージします。</p>
       </div>
       <div class="notice">
         <strong>Gemini APIを使用します</strong>
-        <p>選択した画像とローカルOCR結果をGoogle Geminiへ送信してCSVを作成します。APIキーは <code>Data/config/gemini_api_key.txt</code> に1行で貼り付けてください。APIキーをGitHubへ登録・コミットしないでください。このファイルはGit管理対象外の <code>Data/</code> 内に置きます。</p>
+        <p>選択した写真を前処理してGoogle Geminiへ送信します。ローカルOCR結果はGeminiへ送信しません。APIキーは <code>Data/config/gemini_api_key.txt</code> に1行で貼り付けてください。APIキーをGitHubへ登録・コミットしないでください。このファイルはGit管理対象外の <code>Data/</code> 内に置きます。</p>
       </div>
       <div class="workflow-step">
         <h3>1. 保存済みCSVを選択して読み込む</h3>
@@ -41,12 +42,10 @@
         </div>
         <p id="csv-file-status" class="status" role="status"></p>
         <p class="field-label">読み込んだCSV（表形式）</p>
-        <div class="table-scroll">
-          <table id="csv-table" class="data-table" aria-label="読み込んだCSV"></table>
-        </div>
+        <div id="csv-table" class="csv-table-scroll" role="region" aria-label="読み込んだCSV"></div>
       </div>
       <div class="workflow-step">
-        <h3>2. 写真を選択してローカルOCRを実行</h3>
+        <h3>2. 写真を選択し、必要ならローカルOCRで確認</h3>
         <div class="ocr-row">
           <label for="ocr-photo">OCRする写真</label>
           <div id="ocr-photo-list" class="ocr-photo-list"></div>
@@ -61,11 +60,11 @@
         <textarea id="ocr-content" class="ocr-editor" spellcheck="false" readonly></textarea>
         <label class="field-label" for="ocr-alternate-content">補助OCR結果（別レイアウト）</label>
         <textarea id="ocr-alternate-content" class="ocr-editor" spellcheck="false" readonly></textarea>
-        <p class="hint">複数の写真を選択すると、選択順にOCRして合成します。主OCRと補助OCRは異なるレイアウトで認識します。番号・品詞などの読み落としを補う候補として画像と照合してください。Tesseract本体と <code>eng</code> / <code>jpn</code> / <code>osd</code> 言語データが必要です（<code>osd</code> は画像の向き判定用）。</p>
+        <p class="hint">ローカルOCRは任意の確認用です。Tesseract本体と <code>eng</code> / <code>jpn</code> / <code>osd</code> 言語データが必要です（<code>osd</code> は画像の向き判定用）。</p>
       </div>
       <div class="workflow-step">
-        <h3>3. Geminiで画像とOCRを照合しCSVを作成</h3>
-        <p class="hint">画像を優先して読み取り、2種類のOCR結果と照合します。保存済みCSVと同じ列・順序で出力します。画像の文字が不鮮明な場合は正確さを保証できないため、必ず下の表を画像と見比べてください。</p>
+        <h3>3. Geminiで前処理画像からCSVを作成</h3>
+        <p class="hint">見開き分割・赤文字強調・背景補正をした画像だけをGeminiに送ります。ローカルOCR本文は送らず、指定したJSON形式で保存済みCSVと同じ列のデータを取得します。必ず下の表を画像と見比べてください。</p>
         <button id="create-gemini-csv" class="button secondary">GeminiでCSVを作成</button>
         <p id="gemini-status" class="status" role="status"></p>
       </div>
@@ -84,6 +83,57 @@
       <p id="csv-status" class="status" role="status"></p>
     </section>
     </div>
+
+    <section class="panel" id="google-photo-to-csv">
+      <div class="section-heading">
+        <div><p class="step">03 / GOOGLE PHOTO TO CSV</p><h2>Google Photo to CSV</h2></div>
+        <p>Google Photosのアルバムから選んだ写真をGeminiへ送り、CSVを作成します。</p>
+      </div>
+      <div class="notice">
+        <strong>Google Photos APIとGemini APIを使用します</strong>
+        <p>Google Photos Pickerを別タブで開きます。アルバム一覧はPicker内で検索してください。選択した画像はローカルサーバーをメモリ上で一時的に経由してGeminiへ送信されます。ローカルOCR・画像加工・画像ファイルの保存は行いません。Google PhotosとGeminiの両方へ画像を送信することを理解したうえで同意してください。</p>
+        <label class="google-photo-consent">
+          <input id="google-photo-consent" type="checkbox">
+          Google Photosで選んだ画像をGemini APIへ送信することに同意します
+        </label>
+      </div>
+      <div class="ocr-row">
+        <button id="google-photo-authorize" class="button secondary" type="button">Google Photosに接続</button>
+        <button id="google-photo-pick" class="button primary" type="button" disabled>アルバムから写真を選択</button>
+      </div>
+      <p id="google-photo-connection-status" class="status" role="status"></p>
+      <p id="google-photo-status" class="status" role="status"></p>
+      <div class="workflow-step">
+        <h3>1. 保存済みCSVを選択して読み込む</h3>
+        <div class="ocr-row">
+          <label for="google-csv-file">保存済みCSV</label>
+          <select id="google-csv-file"><option value="">CSVを選択</option></select>
+          <button id="google-load-csv" class="button secondary" type="button">選択したCSVを読み込む</button>
+          <a id="google-download-csv" class="button secondary" hidden>選択CSVをダウンロード</a>
+        </div>
+        <p id="google-csv-file-status" class="status" role="status"></p>
+        <p class="field-label">読み込んだCSV</p>
+        <div id="google-csv-table" class="csv-table-scroll" role="region" aria-label="Google Photo to CSVの読み込んだCSV"></div>
+      </div>
+      <div class="workflow-step">
+        <h3>2. Google Photos Pickerでアルバムの写真を選択</h3>
+        <div id="google-picked-photos" class="google-picked-photos" aria-live="polite">まだ写真が選択されていません。</div>
+        <p class="hint">一度に選択できる写真は最大50枚です。動画はCSV作成対象外です。</p>
+        <button id="google-photo-clear" class="button secondary" type="button" disabled>Google Photosの選択を解除</button>
+        <button id="google-generate-csv" class="button primary" type="button" disabled>選択画像からCSVを作成</button>
+      </div>
+      <div class="workflow-step">
+        <h3>3. 作成したCSVを確認・修正</h3>
+        <div class="table-scroll">
+          <table id="google-generated-table" class="data-table editable-table" aria-label="Google Photosから作成したCSV"></table>
+        </div>
+      </div>
+      <div class="workflow-step">
+        <h3>4. 修正結果を保存済みCSVへマージ</h3>
+        <button id="google-merge-save-csv" class="button primary" type="button">マージして保存</button>
+      </div>
+      <p id="google-csv-status" class="status" role="status"></p>
+    </section>
 
     <section class="panel" id="csv-to-anki">
       <div class="section-heading">

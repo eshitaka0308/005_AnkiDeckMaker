@@ -31,9 +31,15 @@ class AppTests(unittest.TestCase):
         ]
         for patcher in self.path_patches:
             patcher.start()
+        self.orientation_patch = patch(
+            "pytesseract.image_to_osd",
+            return_value={"rotate": "0"},
+        )
+        self.orientation_patch.start()
         app_module.ensure_data_directories()
 
     def tearDown(self):
+        self.orientation_patch.stop()
         for patcher in reversed(self.path_patches):
             patcher.stop()
         self.temporary_directory.cleanup()
@@ -70,6 +76,100 @@ class AppTests(unittest.TestCase):
         self.assertEqual(image_argument.size, (1200, 960))
         self.assertEqual(ocr.call_args_list[0].kwargs["config"], "--psm 6")
         self.assertEqual(ocr.call_args_list[1].kwargs["config"], "--psm 11")
+
+    def test_ocr_corrects_quarter_turn_before_splitting_pages(self):
+        image_path = self.data_dir / "Photo" / "sideways.jpg"
+        Image.new("RGB", (400, 300), "white").save(image_path)
+        with (
+            patch("pytesseract.image_to_osd", return_value={"rotate": "90"}) as osd,
+            patch(
+                "pytesseract.image_to_string",
+                side_effect=["recognized words", "alternate words"],
+            ) as ocr,
+        ):
+            response = self.client.post("/api/ocr/sideways.jpg")
+
+        self.assertEqual(response.status_code, 200)
+        osd.assert_called_once()
+        self.assertEqual(ocr.call_count, 2)
+        self.assertEqual(ocr.call_args_list[0].args[0].size, (900, 1200))
+
+    def test_orientation_correction_uses_tesseract_rotation_direction(self):
+        import pytesseract
+
+        image = Image.new("RGB", (2, 3))
+        image.putdata(
+            [
+                (255, 0, 0),
+                (0, 255, 0),
+                (0, 0, 255),
+                (255, 255, 0),
+                (0, 0, 0),
+                (255, 255, 255),
+            ]
+        )
+        expected_top_left = {
+            0: (0, 0),
+            90: (0, 2),
+            180: (1, 2),
+            270: (1, 0),
+        }
+
+        for rotation, source_pixel in expected_top_left.items():
+            with self.subTest(rotation=rotation):
+                with patch(
+                    "pytesseract.image_to_osd",
+                    return_value={"rotate": str(rotation)},
+                ):
+                    corrected, warning = app_module._correct_image_orientation(
+                        image, pytesseract
+                    )
+
+                self.assertIsNone(warning)
+                expected_size = (2, 3) if rotation in (0, 180) else (3, 2)
+                self.assertEqual(corrected.size, expected_size)
+                self.assertEqual(
+                    corrected.getpixel((0, 0)),
+                    image.getpixel(source_pixel),
+                )
+
+    def test_ocr_applies_exif_orientation_before_osd(self):
+        image_path = self.data_dir / "Photo" / "exif-sideways.jpg"
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (400, 300), "white").save(image_path, exif=exif)
+        with (
+            patch("pytesseract.image_to_osd", return_value={"rotate": "0"}) as osd,
+            patch(
+                "pytesseract.image_to_string",
+                side_effect=["recognized words", "alternate words"],
+            ),
+        ):
+            response = self.client.post("/api/ocr/exif-sideways.jpg")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(osd.call_args.args[0].size, (300, 400))
+
+    def test_ocr_continues_with_warning_when_orientation_detection_fails(self):
+        import pytesseract
+
+        image_path = self.data_dir / "Photo" / "orientation-error.jpg"
+        Image.new("RGB", (100, 80), "white").save(image_path)
+        with (
+            patch(
+                "pytesseract.image_to_osd",
+                side_effect=pytesseract.TesseractError(1, "osd data unavailable"),
+            ),
+            patch(
+                "pytesseract.image_to_string",
+                side_effect=["recognized words", "alternate words"],
+            ),
+        ):
+            response = self.client.post("/api/ocr/orientation-error.jpg")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["text"], "recognized words")
+        self.assertIn("向きを自動判定できませんでした", response.json["warning"])
 
     def test_ocr_splits_a_landscape_spread_and_keeps_page_order(self):
         image_path = self.data_dir / "Photo" / "spread.jpg"
@@ -514,6 +614,57 @@ class AppTests(unittest.TestCase):
         self.assertIn("AAA::CCC", saved.json["deck_names"])
         self.assertEqual(saved.json["notes"][0]["guid"], guid)
         self.assertEqual(saved.json["notes"][0]["meaning"], "挨拶")
+
+    def test_apkg_deck_counts_and_cascade_delete_refresh_package_contents(self):
+        root_preset = {
+            "name": "単語テスト",
+            "deck_name": "Root::Child",
+            "front_fields": ["meaning"],
+            "back_fields": ["english_word"],
+            "extra_fields": ["lesson"],
+        }
+        keep_preset = {**root_preset, "deck_name": "Keep"}
+        root_row = {
+            "lesson": "1",
+            "word_number": "1",
+            "english_word": "apple",
+            "part_of_speech": "名詞",
+            "meaning": "りんご",
+            "english_example": "An apple.",
+            "japanese_translation": "りんご。",
+            "page_number": "10",
+        }
+        keep_row = {
+            **root_row,
+            "word_number": "2",
+            "english_word": "book",
+            "meaning": "本",
+        }
+        apkg_path = self.data_dir / "Anki" / "decks.apkg"
+        app_module.build_apkg([root_row], root_preset, apkg_path)
+        app_module.add_vocabulary_to_apkg(apkg_path, keep_preset, [keep_row])
+
+        loaded = self.client.post("/api/apkg/load", json={"file": "decks.apkg"})
+        self.assertEqual(loaded.status_code, 200, loaded.json)
+        self.assertEqual(loaded.json["deck_counts"]["Root::Child"], 1)
+        self.assertEqual(loaded.json["deck_counts"]["Keep"], 1)
+
+        saved = self.client.post(
+            "/api/apkg/save",
+            json={
+                "file": "decks.apkg",
+                "deck_renames": {},
+                "deck_deletes": ["Root"],
+                "note_updates": [],
+                "note_deletes": [],
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertFalse(any(name == "Root" or name.startswith("Root::") for name in saved.json["deck_names"]))
+        self.assertIn("Keep", saved.json["deck_names"])
+        self.assertEqual(saved.json["deck_counts"]["Keep"], 1)
+        self.assertEqual(len(saved.json["notes"]), 1)
+        self.assertTrue(list((self.data_dir / "Anki").glob("decks_*.apkg")))
 
     def test_apkg_add_uploads_csv_and_adds_filtered_notes_to_existing_package(self):
         preset = {

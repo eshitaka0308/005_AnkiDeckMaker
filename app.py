@@ -238,6 +238,30 @@ def _rotate_page(image, angle):
     )
 
 
+def _correct_image_orientation(image, pytesseract):
+    try:
+        orientation = pytesseract.image_to_osd(
+            image,
+            lang="osd",
+            output_type=pytesseract.Output.DICT,
+        )
+        rotation = int(orientation["rotate"])
+        if rotation not in (0, 90, 180, 270):
+            raise ValueError(f"unsupported rotation: {rotation}")
+    except (
+        pytesseract.pytesseract.TesseractError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return image, (
+            "画像の向きを自動判定できませんでした。文字が十分写っているか、"
+            "Tesseractのosd言語データを確認してください。元の向きでOCRを続行しました。"
+        )
+
+    return (image.rotate(-rotation, expand=True) if rotation else image), None
+
+
 def preprocess_ocr_images(image):
     import cv2
     import numpy as np
@@ -679,6 +703,17 @@ def read_apkg_data(apkg_path: Path) -> dict[str, Any]:
                 for deck_id, deck in deck_map.items()
                 if isinstance(deck, dict)
             }
+            note_counts_by_deck_id = {
+                str(deck_id): int(note_count)
+                for deck_id, note_count in connection.execute(
+                    "SELECT did, COUNT(DISTINCT nid) FROM cards GROUP BY did"
+                )
+            }
+            deck_counts = {
+                deck_name: note_counts_by_deck_id.get(deck_id, 0)
+                for deck_id, deck_name in deck_names_by_id.items()
+                if deck_name
+            }
 
             model_fields: dict[str, list[str]] = {}
             for model_id, model in model_map.items():
@@ -716,6 +751,7 @@ def read_apkg_data(apkg_path: Path) -> dict[str, Any]:
         temporary_directory.cleanup()
 
     metadata["notes"] = notes
+    metadata["deck_counts"] = deck_counts
     return metadata
 
 
@@ -1332,11 +1368,15 @@ def create_app() -> Flask:
         if not photo_path.is_file() or photo_path.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
             return jsonify(error="指定された写真が見つかりません。"), 404
         try:
-            from PIL import Image
+            from PIL import Image, ImageOps
             from PIL import UnidentifiedImageError
             import pytesseract
 
             with Image.open(photo_path) as image:
+                image = ImageOps.exif_transpose(image)
+                image, orientation_warning = _correct_image_orientation(
+                    image, pytesseract
+                )
                 pages = preprocess_ocr_images(image)
             recognized_pages = []
             alternate_pages = []
@@ -1371,13 +1411,21 @@ def create_app() -> Flask:
             return jsonify(error=f"画像ファイルを開けません: {error}"), 400
         except OSError as error:
             return jsonify(error=f"OCR対象の画像を読み込めません: {error}"), 500
+        warnings = [orientation_warning] if orientation_warning else []
         if not text.strip():
+            warnings.append(
+                "文字を読み取れませんでした。明るくして、ページに近づき、正面から撮影してください。"
+            )
             return jsonify(
                 text="",
                 alternate_text="",
-                warning="文字を読み取れませんでした。明るくして、ページに近づき、正面から撮影してください。",
+                warning=" ".join(warnings),
             )
-        return jsonify(text=text, alternate_text=alternate_text)
+        return jsonify(
+            text=text,
+            alternate_text=alternate_text,
+            warning=" ".join(warnings) if warnings else None,
+        )
 
     @app.post("/api/gemini/csv")
     def create_gemini_csv():

@@ -23,6 +23,8 @@ let loadedApkgFile = "";
 let apkgDeckNames = [];
 let loadedAddApkgFile = "";
 let loadedAddCsvFile = "";
+let addApkgDeckNames = [];
+let addApkgDeckCounts = {};
 
 async function requestJson(url, options = {}) {
   let response;
@@ -221,23 +223,27 @@ document.querySelector("#run-ocr").addEventListener("click", async () => {
   const progressText = document.querySelector("#ocr-progress-text");
   const progressBar = document.querySelector("#ocr-progress-bar");
   const stages = [
-    { after: 0, percent: 5, label: "準備" },
+    { after: 0, percent: 5, label: "向き判定・準備" },
     { after: 800, percent: 20, label: "画像前処理" },
     { after: 2000, percent: 45, label: "文字認識" },
     { after: 5000, percent: 70, label: "文字認識" },
     { after: 10000, percent: 85, label: "結果整理" },
     { after: 20000, percent: 90, label: "認識継続" },
   ];
-  const startedAt = performance.now();
+  let currentPhotoIndex = 0;
+  let currentPhotoStartedAt = performance.now();
   let currentPercent = 0;
   const updateProgress = () => {
-    const elapsed = performance.now() - startedAt;
+    const elapsed = performance.now() - currentPhotoStartedAt;
     const stage = stages.filter((item) => elapsed >= item.after).at(-1);
-    currentPercent = stage.percent;
+    currentPercent = Math.min(
+      99,
+      ((currentPhotoIndex + stage.percent / 100) / filenames.length) * 100,
+    );
     progressBar.value = currentPercent;
     const elapsedSeconds = Math.floor(elapsed / 1000);
     progressText.textContent =
-      `${filenames.length}件のOCRを実行中です（${stage.label}・経過 ${elapsedSeconds}秒・推定 ${currentPercent}%）`;
+      `写真 ${currentPhotoIndex + 1}/${filenames.length}（${filenames[currentPhotoIndex]}）を処理中です（${stage.label}・この写真の経過 ${elapsedSeconds}秒・全体推定 ${Math.floor(currentPercent)}%）`;
   };
   progress.hidden = false;
   updateProgress();
@@ -246,20 +252,34 @@ document.querySelector("#run-ocr").addEventListener("click", async () => {
   setStatus("csv-status", "");
   try {
     const results = [];
-    for (const filename of filenames) {
+    for (const [index, filename] of filenames.entries()) {
+      currentPhotoIndex = index;
+      currentPhotoStartedAt = performance.now();
+      updateProgress();
       results.push(await requestJson(`/api/ocr/${encodeURIComponent(filename)}`, { method: "POST" }));
     }
     document.querySelector("#ocr-content").value = results.map((result) => result.text).filter(Boolean).join("\n\n");
     document.querySelector("#ocr-alternate-content").value = results.map((result) => result.alternate_text || "").filter(Boolean).join("\n\n");
+    const warnings = results.flatMap((result, index) =>
+      result.warning ? [`${filenames[index]}: ${result.warning}`] : [],
+    );
     resetGeneratedCsv();
     currentPercent = 100;
     progressBar.value = currentPercent;
     progressText.textContent = "OCR完了（100%）";
     const combinedText = document.querySelector("#ocr-content").value;
     if (!combinedText.trim()) {
-      setStatus("csv-status", "文字を読み取れませんでした。選択した写真を確認してください。", true);
+      setStatus(
+        "csv-status",
+        warnings.join(" ") || "文字を読み取れませんでした。選択した写真を確認してください。",
+        true,
+      );
     } else {
-      setStatus("csv-status", `${filenames.length}件の写真でOCRが完了しました（${combinedText.trim().length}文字）。読み取り結果を確認してください。`);
+      const completionMessage = `${filenames.length}件の写真でOCRが完了しました（${combinedText.trim().length}文字）。読み取り結果を確認してください。`;
+      setStatus(
+        "csv-status",
+        warnings.length ? `${completionMessage} 注意: ${warnings.join(" ")}` : completionMessage,
+      );
     }
   } catch (error) {
     progressText.textContent = `OCRを中断しました（推定 ${currentPercent}%）`;
@@ -362,14 +382,48 @@ function appendDeckTree(container, tree) {
   container.replaceChildren(list);
 }
 
-function appendDeckNameList(container, deckNames) {
+function appendDeckNameList(container, deckNames, deckCounts = {}) {
   container.replaceChildren();
   if (!deckNames.length) {
     container.textContent = "表示できるデッキ階層がありません。";
     return;
   }
-  container.textContent = deckNames.join("\n");
+  container.textContent = deckNames
+    .map((deckName) => `${deckName}（${deckCounts[deckName] || 0}語）`)
+    .join("\n");
   container.style.whiteSpace = "pre-wrap";
+}
+
+function renderAddDeckControls(preserveDestination = false) {
+  const destinationSelect = document.querySelector("#existing-deck-add-select");
+  const selectedDestination = preserveDestination ? destinationSelect.value : "";
+  destinationSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
+  addApkgDeckNames.forEach(
+    (deckName) => destinationSelect.add(new Option(deckName, deckName)),
+  );
+  if (addApkgDeckNames.includes(selectedDestination)) {
+    destinationSelect.value = selectedDestination;
+  }
+
+  const deleteSelect = document.querySelector("#delete-existing-deck-select");
+  deleteSelect.replaceChildren(new Option("削除するデッキを選択", ""));
+  addApkgDeckNames.forEach((deckName) => deleteSelect.add(new Option(deckName, deckName)));
+  document.querySelector("#delete-existing-deck").disabled =
+    !loadedAddApkgFile || !deleteSelect.value;
+
+  appendDeckNameList(
+    document.querySelector("#deck-add-tree"),
+    filteredDeckNames(addApkgDeckNames, destinationSelect.value),
+    addApkgDeckCounts,
+  );
+}
+
+function applyAddApkgData(result, statusMessage) {
+  loadedAddApkgFile = result.file;
+  addApkgDeckNames = result.deck_names || [];
+  addApkgDeckCounts = result.deck_counts || {};
+  renderAddDeckControls();
+  setStatus("apkg-add-status", statusMessage);
 }
 
 function filteredDeckNames(deckNames, selectedDeck) {
@@ -449,7 +503,7 @@ function applyApkgData(result) {
   loadedApkgFile = result.file;
   apkgDeckNames = result.deck_names || [];
   const tree = document.querySelector("#deck-tree");
-  appendDeckNameList(tree, apkgDeckNames);
+  appendDeckNameList(tree, apkgDeckNames, result.deck_counts || {});
   renderDeckEditors(apkgDeckNames);
   renderApkgNotes(result.notes || []);
 
@@ -458,14 +512,6 @@ function applyApkgData(result) {
     existingSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
     apkgDeckNames.forEach((deckName) => existingSelect.add(new Option(deckName, deckName)));
   }
-  const addExistingSelect = document.querySelector("#existing-deck-add-select");
-  addExistingSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
-  apkgDeckNames.forEach((deckName) => addExistingSelect.add(new Option(deckName, deckName)));
-  appendDeckNameList(
-    document.querySelector("#deck-add-tree"),
-    filteredDeckNames(apkgDeckNames, addExistingSelect.value),
-  );
-
   setStatus("apkg-status", `${result.file} を読み込みました（デッキ ${apkgDeckNames.length}件・ノート ${(result.notes || []).length}件）。`);
 }
 
@@ -526,13 +572,7 @@ document.querySelector("#apkg-add-upload").addEventListener("change", async (eve
     const result = await requestJson("/api/apkg", { method: "POST", body: form });
     await refreshApkgFiles();
     document.querySelector("#apkg-add-file").value = result.file;
-    loadedAddApkgFile = result.file;
-    apkgDeckNames = result.deck_names || [];
-    const addExistingSelect = document.querySelector("#existing-deck-add-select");
-    addExistingSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
-    (result.deck_names || []).forEach((deckName) => addExistingSelect.add(new Option(deckName, deckName)));
-    appendDeckNameList(document.querySelector("#deck-add-tree"), result.deck_names || []);
-    setStatus("apkg-add-status", `${result.file} を読み込みました。`);
+    applyAddApkgData(result, `${result.file} を読み込みました。`);
   } catch (error) {
     setStatus("apkg-add-status", error.message, true);
   } finally {
@@ -549,13 +589,7 @@ document.querySelector("#load-apkg-add").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ file: filename }),
     });
-    loadedAddApkgFile = result.file;
-    apkgDeckNames = result.deck_names || [];
-    const addExistingSelect = document.querySelector("#existing-deck-add-select");
-    addExistingSelect.replaceChildren(new Option("既存デッキを選択しない", ""));
-    (result.deck_names || []).forEach((deckName) => addExistingSelect.add(new Option(deckName, deckName)));
-    appendDeckNameList(document.querySelector("#deck-add-tree"), result.deck_names || []);
-    setStatus("apkg-add-status", `${result.file} を読み込みました。`);
+    applyAddApkgData(result, `${result.file} を読み込みました。`);
   } catch (error) {
     setStatus("apkg-add-status", error.message, true);
   }
@@ -564,8 +598,73 @@ document.querySelector("#load-apkg-add").addEventListener("click", async () => {
 document.querySelector("#existing-deck-add-select").addEventListener("change", (event) => {
   appendDeckNameList(
     document.querySelector("#deck-add-tree"),
-    filteredDeckNames(apkgDeckNames, event.target.value),
+    filteredDeckNames(addApkgDeckNames, event.target.value),
+    addApkgDeckCounts,
   );
+});
+
+document.querySelector("#delete-existing-deck-select").addEventListener("change", (event) => {
+  document.querySelector("#delete-existing-deck").disabled =
+    !loadedAddApkgFile || !event.target.value;
+});
+
+document.querySelector("#delete-existing-deck").addEventListener("click", async () => {
+  const deleteSelect = document.querySelector("#delete-existing-deck-select");
+  const deckName = deleteSelect.value;
+  if (!loadedAddApkgFile) {
+    return setStatus("apkg-add-status", "先に追加先のAPKGを読み込んでください。", true);
+  }
+  if (!deckName) {
+    return setStatus("apkg-add-status", "削除するデッキを選択してください。", true);
+  }
+
+  const affectedDeckNames = addApkgDeckNames.filter(
+    (name) => name === deckName || name.startsWith(`${deckName}::`),
+  );
+  const affectedWordCount = affectedDeckNames.reduce(
+    (total, name) => total + (addApkgDeckCounts[name] || 0),
+    0,
+  );
+  const subdeckCount = affectedDeckNames.filter((name) => name !== deckName).length;
+  const scope = subdeckCount
+    ? `配下の${subdeckCount}件のサブデッキを含めて`
+    : "";
+  if (
+    !window.confirm(
+      `「${deckName}」${scope}削除します。登録単語 ${affectedWordCount}語も削除され、APKGのバックアップが作成されます。続行しますか？`,
+    )
+  ) {
+    return;
+  }
+
+  const button = document.querySelector("#delete-existing-deck");
+  button.disabled = true;
+  try {
+    const result = await requestJson("/api/apkg/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        file: loadedAddApkgFile,
+        deck_renames: {},
+        deck_deletes: [deckName],
+        note_updates: [],
+        note_deletes: [],
+      }),
+    });
+    const previousDestination = document.querySelector("#existing-deck-add-select").value;
+    loadedAddApkgFile = result.file;
+    addApkgDeckNames = result.deck_names || [];
+    addApkgDeckCounts = result.deck_counts || {};
+    renderAddDeckControls(addApkgDeckNames.includes(previousDestination));
+    setStatus(
+      "apkg-add-status",
+      `「${deckName}」と配下のデッキを削除しました。削除前のAPKGバックアップを作成しました。`,
+    );
+  } catch (error) {
+    setStatus("apkg-add-status", error.message, true);
+  } finally {
+    button.disabled = !loadedAddApkgFile || !deleteSelect.value;
+  }
 });
 
 document.querySelector("#apkg-csv-upload").addEventListener("change", async (event) => {
@@ -747,8 +846,9 @@ document.querySelector("#add-to-apkg").addEventListener("click", async () => {
       }),
     });
     loadedAddApkgFile = result.file;
-    apkgDeckNames = result.deck_names || [];
-    appendDeckNameList(document.querySelector("#deck-add-tree"), apkgDeckNames);
+    addApkgDeckNames = result.deck_names || [];
+    addApkgDeckCounts = result.deck_counts || {};
+    renderAddDeckControls(true);
     setStatus("apkg-add-status", `${result.file} に単語を追加しました。`);
   } catch (error) {
     setStatus("apkg-add-status", error.message, true);

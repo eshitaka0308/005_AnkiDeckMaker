@@ -61,7 +61,7 @@
         <textarea id="ocr-content" class="ocr-editor" spellcheck="false" readonly></textarea>
         <label class="field-label" for="ocr-alternate-content">補助OCR結果（別レイアウト）</label>
         <textarea id="ocr-alternate-content" class="ocr-editor" spellcheck="false" readonly></textarea>
-        <p class="hint">複数の写真を選択すると、選択順にOCRして合成します。主OCRと補助OCRは異なるレイアウトで認識します。番号・品詞などの読み落としを補う候補として画像と照合してください。Tesseract本体と <code>eng</code> / <code>jpn</code> 言語データが必要です。</p>
+        <p class="hint">複数の写真を選択すると、選択順にOCRして合成します。主OCRと補助OCRは異なるレイアウトで認識します。番号・品詞などの読み落としを補う候補として画像と照合してください。Tesseract本体と <code>eng</code> / <code>jpn</code> / <code>osd</code> 言語データが必要です（<code>osd</code> は画像の向き判定用）。</p>
       </div>
       <div class="workflow-step">
         <h3>3. Geminiで画像とOCRを照合しCSVを作成</h3>
@@ -148,20 +148,28 @@
           </div>
           <p id="apkg-add-status" class="status" role="status"></p>
         </div>
-        <div class="anki-layout">
-          <div>
-            <p class="field-label">既存デッキから追加先を選択</p>
-            <select id="existing-deck-add-select"><option value="">既存デッキを選択しない</option></select>
-            <label class="field-label" for="new-deck-add-name">新規デッキ名・階層</label>
-            <input id="new-deck-add-name" type="text" placeholder="AAA::BBB::CCC">
-            <p class="hint">Ankiと同じ <code>::</code> 形式です。</p>
-            <label class="field-label" for="new-subdeck-add-name">追加するサブデッキ名（任意）</label>
-            <input id="new-subdeck-add-name" type="text" placeholder="Lesson 1">
+        <div class="workflow-step">
+          <label class="field-label" for="existing-deck-add-select">既存デッキから追加先を選択</label>
+          <select id="existing-deck-add-select"><option value="">既存デッキを選択しない</option></select>
+        </div>
+        <div class="workflow-step">
+          <p class="field-label">既存デッキ・サブデッキの階層</p>
+          <div id="deck-add-tree" class="deck-tree">APKGを読み込むと階層を表示します。</div>
+        </div>
+        <div class="workflow-step">
+          <label class="field-label" for="delete-existing-deck-select">既存デッキから削除するデッキを選択</label>
+          <div class="deck-action-row">
+            <select id="delete-existing-deck-select"><option value="">削除するデッキを選択</option></select>
+            <button id="delete-existing-deck" class="button danger" type="button" disabled>選択したデッキを削除</button>
           </div>
-          <div>
-            <p class="field-label">既存デッキ・サブデッキの階層</p>
-            <div id="deck-add-tree" class="deck-tree">APKGを読み込むと階層を表示します。</div>
-          </div>
+          <p class="hint">選択したデッキと配下のサブデッキ・単語を削除します。削除前のAPKGバックアップを作成します。</p>
+        </div>
+        <div class="workflow-step">
+          <label class="field-label" for="new-deck-add-name">新規デッキ名・階層</label>
+          <input id="new-deck-add-name" type="text" placeholder="AAA::BBB::CCC">
+          <p class="hint">Ankiと同じ <code>::</code> 形式です。</p>
+          <label class="field-label" for="new-subdeck-add-name">追加するサブデッキ名（任意）</label>
+          <input id="new-subdeck-add-name" type="text" placeholder="Lesson 1">
         </div>
         <div class="workflow-step">
           <h3>CSVの追加範囲を絞り込む</h3>

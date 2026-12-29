@@ -1019,6 +1019,22 @@ class AppTests(unittest.TestCase):
         self.assertIn(new_deck, loaded["deck_names"])
         self.assertEqual(loaded["deck_counts"][original_deck], 1)
         self.assertEqual(loaded["deck_counts"][new_deck], 1)
+        with zipfile.ZipFile(apkg_path) as archive:
+            database_name = (
+                "collection.anki21"
+                if "collection.anki21" in archive.namelist()
+                else "collection.anki2"
+            )
+            with tempfile.TemporaryDirectory() as temporary_directory:
+                database_path = Path(temporary_directory) / database_name
+                database_path.write_bytes(archive.read(database_name))
+                with sqlite3.connect(database_path) as connection:
+                    deck_map = json.loads(
+                        connection.execute("SELECT decks FROM col").fetchone()[0]
+                    )
+        self.assertTrue(
+            all(int(deck_id) == deck["id"] for deck_id, deck in deck_map.items())
+        )
 
         notes_by_deck = [
             note for note in loaded["notes"]

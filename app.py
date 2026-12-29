@@ -1048,7 +1048,12 @@ def build_apkg(rows: list[dict[str, str]], preset: dict[str, Any], output: Path)
             for field in CSV_FIELDS
         ]
         note_guid = genanki.guid_for(
-            row["lesson"], row["word_number"], row["english_word"], row["page_number"]
+            "deck-scoped-v2",
+            preset["deck_name"],
+            row["lesson"],
+            row["word_number"],
+            row["english_word"],
+            row["page_number"],
         )
         deck.add_note(genanki.Note(model=model, fields=fields, guid=note_guid))
         notes_added += 1
@@ -1494,6 +1499,10 @@ def add_vocabulary_to_apkg(
                 target_deck["name"] = deck_name
                 target_decks[str(target_deck_id)] = target_deck
 
+            for deck_id, deck in target_decks.items():
+                if isinstance(deck, dict):
+                    deck["id"] = int(deck_id)
+
             for model_id, model in incoming_models.items():
                 target_models[str(model_id)] = model
 
@@ -1526,30 +1535,72 @@ def add_vocabulary_to_apkg(
                 for deck_id, deck in target_decks.items()
                 if isinstance(deck, dict)
             }
-            existing_guid_decks = {
-                (str(row["guid"]), deck_names_by_id.get(str(row["did"]), ""))
+
+            def model_field_names(model_map: dict[str, Any], model_id: str) -> list[str]:
+                model = model_map.get(model_id)
+                if not isinstance(model, dict):
+                    return []
+                return [
+                    str(field.get("name", "")).strip()
+                    for field in model.get("flds", [])
+                    if isinstance(field, dict)
+                ]
+
+            def note_key(
+                model_map: dict[str, Any],
+                note_deck_name: str,
+                model_id: str,
+                fields_text: str,
+            ) -> tuple[str, str, str, str, str] | None:
+                field_names = model_field_names(model_map, model_id)
+                values = str(fields_text).split("\x1f")
+                fields = {
+                    field_name: values[index] if index < len(values) else ""
+                    for index, field_name in enumerate(field_names)
+                }
+                if not fields.get("english_word"):
+                    return None
+                return (
+                    note_deck_name,
+                    fields.get("lesson", ""),
+                    fields.get("word_number", ""),
+                    fields.get("english_word", ""),
+                    fields.get("page_number", ""),
+                )
+
+            existing_keys = {
+                note_key(
+                    target_models,
+                    deck_names_by_id.get(str(row["did"]), ""),
+                    str(row["mid"]),
+                    str(row["flds"]),
+                )
                 for row in target_connection.execute(
-                    "SELECT n.guid, c.did FROM notes n JOIN cards c ON c.nid = n.id"
+                    "SELECT n.mid, n.flds, c.did FROM notes n JOIN cards c ON c.nid = n.id"
                 ).fetchall()
             }
+            existing_keys.discard(None)
             note_id_map: dict[int, int] = {}
 
             incoming_notes = incoming_connection.execute("SELECT * FROM notes").fetchall()
             for incoming_note in incoming_notes:
-                original_guid = str(incoming_note["guid"])
-                if (original_guid, deck_name) in existing_guid_decks:
+                incoming_key = note_key(
+                    incoming_models,
+                    deck_name,
+                    str(incoming_note["mid"]),
+                    str(incoming_note["flds"]),
+                )
+                if incoming_key is None or incoming_key in existing_keys:
                     continue
 
-                guid = original_guid
-                existing_for_guid = {
-                    existing_deck
-                    for existing_guid, existing_deck in existing_guid_decks
-                    if existing_guid == original_guid
-                }
-                if existing_for_guid:
-                    guid = genanki.guid_for(deck_name, original_guid)
-                    if (guid, deck_name) in existing_guid_decks:
-                        continue
+                guid = genanki.guid_for(
+                    "deck-scoped-v2",
+                    incoming_key[0],
+                    incoming_key[1],
+                    incoming_key[2],
+                    incoming_key[3],
+                    incoming_key[4],
+                )
 
                 old_note_id = int(incoming_note["id"])
                 new_note_id = next_note_id
@@ -1573,7 +1624,7 @@ def add_vocabulary_to_apkg(
                     f"INSERT INTO notes ({','.join(columns)}) VALUES ({placeholders})",
                     values,
                 )
-                existing_guid_decks.add((guid, deck_name))
+                existing_keys.add(incoming_key)
 
             incoming_cards = incoming_connection.execute("SELECT * FROM cards").fetchall()
             for incoming_card in incoming_cards:

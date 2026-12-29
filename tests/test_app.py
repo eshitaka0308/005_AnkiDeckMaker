@@ -2,9 +2,11 @@ import csv
 import datetime
 import io
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -312,6 +314,51 @@ class AppTests(unittest.TestCase):
         downloaded = self.client.get("/download/csv")
         self.assertIn(b"Hello, world.", downloaded.data)
         downloaded.close()
+
+    def test_csv_is_sorted_by_lesson_and_word_number_when_loaded_and_saved(self):
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(app_module.CSV_FIELDS)
+        writer.writerow(["Lesson 10", "1039", "pop", "", "", "", "", "212"])
+        writer.writerow(["Lesson 2", "10", "ten", "", "", "", "", "20"])
+        writer.writerow(["Lesson 9", "1038", "photo", "", "", "", "", "212"])
+        writer.writerow(["Lesson 2", "3", "three", "", "", "", "", "20"])
+
+        saved = self.client.put("/api/csv", json={"content": output.getvalue()})
+        self.assertEqual(saved.status_code, 200)
+
+        loaded = self.client.get("/api/csv")
+        self.assertEqual(
+            [(row["lesson"], row["word_number"]) for row in loaded.json["rows"]],
+            [
+                ("Lesson 2", "3"),
+                ("Lesson 2", "10"),
+                ("Lesson 9", "1038"),
+                ("Lesson 10", "1039"),
+            ],
+        )
+        saved_rows = app_module.read_vocabulary_csv(app_module.CSV_FILE.read_text())
+        self.assertEqual(
+            [(row["lesson"], row["word_number"]) for row in saved_rows],
+            [
+                ("Lesson 2", "3"),
+                ("Lesson 2", "10"),
+                ("Lesson 9", "1038"),
+                ("Lesson 10", "1039"),
+            ],
+        )
+
+        downloaded = self.client.get("/download/csv")
+        downloaded_rows = app_module.read_vocabulary_csv(downloaded.data.decode("utf-8-sig"))
+        self.assertEqual(
+            [(row["lesson"], row["word_number"]) for row in downloaded_rows],
+            [
+                ("Lesson 2", "3"),
+                ("Lesson 2", "10"),
+                ("Lesson 9", "1038"),
+                ("Lesson 10", "1039"),
+            ],
+        )
 
     def test_select_and_map_saved_csv_using_recognized_headers(self):
         target = self.data_dir / "CSV" / "lesson-1.csv"
@@ -933,6 +980,153 @@ class AppTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(len(response.json["notes"]), 2)
+
+    def test_apkg_add_keeps_duplicate_word_in_different_deck_hierarchy(self):
+        row = {
+            "lesson": "10",
+            "word_number": "1038",
+            "english_word": "photograph",
+            "part_of_speech": "名詞",
+            "meaning": "写真",
+            "english_example": "Look at this photograph.",
+            "japanese_translation": "この写真を見て。",
+            "page_number": "212",
+        }
+        original_deck = (
+            "芝_中1_英語_New_Treasure_Vocabulary_Stage1"
+            "::和英_単語::Lesson_10"
+        )
+        new_deck = (
+            "芝_中1_英語_New_Treasure_Vocabulary_Stage1"
+            "::和英_単語::小テスト::13月32日"
+        )
+        preset = {
+            "name": "単語テスト",
+            "deck_name": original_deck,
+            "front_fields": ["english_word"],
+            "back_fields": ["meaning"],
+            "extra_fields": ["lesson"],
+        }
+        apkg_path = self.data_dir / "Anki" / "hierarchy.apkg"
+        app_module.build_apkg([row], preset, apkg_path)
+
+        new_preset = {**preset, "deck_name": new_deck}
+        app_module.add_vocabulary_to_apkg(apkg_path, new_preset, [row])
+        app_module.add_vocabulary_to_apkg(apkg_path, new_preset, [row])
+
+        loaded = app_module.read_apkg_data(apkg_path)
+        self.assertIn(original_deck, loaded["deck_names"])
+        self.assertIn(new_deck, loaded["deck_names"])
+        self.assertEqual(loaded["deck_counts"][original_deck], 1)
+        self.assertEqual(loaded["deck_counts"][new_deck], 1)
+
+        notes_by_deck = [
+            note for note in loaded["notes"]
+            if note["english_word"] == "photograph"
+        ]
+        self.assertEqual(len(notes_by_deck), 2)
+        self.assertEqual(
+            len({note["guid"] for note in notes_by_deck}),
+            2,
+        )
+
+    def test_apkg_add_does_not_reuse_existing_deck_id(self):
+        row = {
+            "lesson": "10",
+            "word_number": "1038",
+            "english_word": "photograph",
+            "part_of_speech": "名詞",
+            "meaning": "写真",
+            "english_example": "Look at this photograph.",
+            "japanese_translation": "この写真を見て。",
+            "page_number": "212",
+        }
+        original_deck = (
+            "芝_中1_英語_New_Treasure_Vocabulary_Stage1"
+            "::和英_単語::Lesson_10"
+        )
+        new_deck = (
+            "芝_中1_英語_New_Treasure_Vocabulary_Stage1"
+            "::和英_単語::小テスト::13月32日"
+        )
+        preset = {
+            "name": "単語テスト",
+            "deck_name": original_deck,
+            "front_fields": ["english_word"],
+            "back_fields": ["meaning"],
+            "extra_fields": ["lesson"],
+        }
+        apkg_path = self.data_dir / "Anki" / "deck-id-collision.apkg"
+        app_module.build_apkg([row], preset, apkg_path)
+
+        incoming_path = self.data_dir / "Anki" / "incoming.apkg"
+        app_module.build_apkg([row], {**preset, "deck_name": new_deck}, incoming_path)
+
+        work = self.data_dir / "deck-id-collision-work"
+        work.mkdir()
+        incoming_work = work / "incoming"
+        incoming_work.mkdir()
+        with zipfile.ZipFile(incoming_path) as archive:
+            archive.extractall(incoming_work)
+        incoming_db_name = "collection.anki21"
+        if not (incoming_work / incoming_db_name).is_file():
+            incoming_db_name = "collection.anki2"
+        with sqlite3.connect(incoming_work / incoming_db_name) as incoming_db:
+            incoming_decks = json.loads(
+                incoming_db.execute("SELECT decks FROM col").fetchone()[0]
+            )
+        incoming_deck_id = next(iter(incoming_decks))
+
+        target_work = work / "target"
+        target_work.mkdir()
+        with zipfile.ZipFile(apkg_path) as archive:
+            archive.extractall(target_work)
+        target_db_name = "collection.anki21"
+        if not (target_work / target_db_name).is_file():
+            target_db_name = "collection.anki2"
+        target_db_path = target_work / target_db_name
+        with sqlite3.connect(target_db_path) as target_db:
+            col_row = target_db.execute("SELECT decks FROM col").fetchone()
+            target_decks = json.loads(col_row[0])
+            original_deck_id = next(
+                deck_id
+                for deck_id, deck in target_decks.items()
+                if isinstance(deck, dict)
+                and deck.get("name") == original_deck
+            )
+            original_deck_data = target_decks.pop(original_deck_id)
+            target_decks[incoming_deck_id] = original_deck_data
+            target_db.execute(
+                "UPDATE col SET decks = ?",
+                (json.dumps(target_decks, ensure_ascii=False),),
+            )
+            target_db.execute(
+                "UPDATE cards SET did = ?",
+                (int(incoming_deck_id),),
+            )
+
+        temporary_output = apkg_path.with_name("deck-id-collision.repacked.apkg")
+        with zipfile.ZipFile(temporary_output, "w", zipfile.ZIP_DEFLATED) as archive:
+            for source_path in sorted(target_work.rglob("*")):
+                if source_path.is_file():
+                    archive.write(
+                        source_path,
+                        source_path.relative_to(target_work).as_posix(),
+                    )
+        apkg_path.unlink()
+        temporary_output.rename(apkg_path)
+
+        app_module.add_vocabulary_to_apkg(
+            apkg_path,
+            {**preset, "deck_name": new_deck},
+            [row],
+        )
+
+        loaded = app_module.read_apkg_data(apkg_path)
+        self.assertIn(original_deck, loaded["deck_names"])
+        self.assertIn(new_deck, loaded["deck_names"])
+        self.assertEqual(loaded["deck_counts"][original_deck], 1)
+        self.assertEqual(loaded["deck_counts"][new_deck], 1)
 
     def test_preset_is_saved_and_package_created(self):
         preset = {

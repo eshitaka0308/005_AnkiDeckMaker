@@ -454,11 +454,30 @@ def read_vocabulary_csv(content: str) -> list[dict[str, str]]:
     missing_fields = [field for field in CSV_FIELDS if field not in reader.fieldnames]
     if missing_fields:
         raise ValueError(f"CSVに必要な列がありません: {', '.join(missing_fields)}")
-    return [
+    rows = [
         {field: (row.get(field) or "").strip() for field in CSV_FIELDS}
         for row in reader
         if any((value or "").strip() for value in row.values())
     ]
+    return sort_vocabulary_rows(rows)
+
+
+def vocabulary_number_sort_value(value: str) -> tuple[int, int, str]:
+    text = value.strip()
+    numbers = re.findall(r"\d+", text)
+    if not numbers:
+        return (1, 0, text.casefold())
+    return (0, int(numbers[-1]), text.casefold())
+
+
+def sort_vocabulary_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    return sorted(
+        rows,
+        key=lambda row: (
+            vocabulary_number_sort_value(row.get("lesson", "")),
+            vocabulary_number_sort_value(row.get("word_number", "")),
+        ),
+    )
 
 
 def csv_path_for(filename: str | None = None) -> Path:
@@ -478,7 +497,7 @@ def serialize_vocabulary(rows: list[dict[str, str]]) -> str:
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=CSV_FIELDS, extrasaction="ignore")
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(sort_vocabulary_rows(rows))
     return output.getvalue()
 
 
@@ -1460,12 +1479,14 @@ def add_vocabulary_to_apkg(
                 ),
                 None,
             )
-            incoming_deck_id = next(iter(incoming_decks), None)
             target_deck_id = existing_deck_id
             if target_deck_id is None:
-                target_deck_id = int(incoming_deck_id) if incoming_deck_id is not None else int(
-                    hashlib.sha256(deck_name.encode("utf-8")).hexdigest()[:8], 16
+                target_deck_id = int(
+                    hashlib.sha256(deck_name.encode("utf-8")).hexdigest()[:8],
+                    16,
                 )
+                while str(target_deck_id) in target_decks:
+                    target_deck_id += 1
                 target_deck = next(iter(incoming_decks.values()), None)
                 if not isinstance(target_deck, dict):
                     target_deck = {"name": deck_name}
@@ -1500,17 +1521,36 @@ def add_vocabulary_to_apkg(
             target_card_ids = target_connection.execute("SELECT COALESCE(MAX(id), 0) FROM cards").fetchone()[0]
             next_card_id = int(target_card_ids) + 1
 
-            existing_guids = {
-                str(row[0])
-                for row in target_connection.execute("SELECT guid FROM notes").fetchall()
+            deck_names_by_id = {
+                str(deck_id): str(deck.get("name", "")).strip()
+                for deck_id, deck in target_decks.items()
+                if isinstance(deck, dict)
+            }
+            existing_guid_decks = {
+                (str(row["guid"]), deck_names_by_id.get(str(row["did"]), ""))
+                for row in target_connection.execute(
+                    "SELECT n.guid, c.did FROM notes n JOIN cards c ON c.nid = n.id"
+                ).fetchall()
             }
             note_id_map: dict[int, int] = {}
 
             incoming_notes = incoming_connection.execute("SELECT * FROM notes").fetchall()
             for incoming_note in incoming_notes:
-                guid = str(incoming_note["guid"])
-                if guid in existing_guids:
+                original_guid = str(incoming_note["guid"])
+                if (original_guid, deck_name) in existing_guid_decks:
                     continue
+
+                guid = original_guid
+                existing_for_guid = {
+                    existing_deck
+                    for existing_guid, existing_deck in existing_guid_decks
+                    if existing_guid == original_guid
+                }
+                if existing_for_guid:
+                    guid = genanki.guid_for(deck_name, original_guid)
+                    if (guid, deck_name) in existing_guid_decks:
+                        continue
+
                 old_note_id = int(incoming_note["id"])
                 new_note_id = next_note_id
                 next_note_id += 1
@@ -1525,12 +1565,15 @@ def add_vocabulary_to_apkg(
                     value = incoming_note[column]
                     if column == "id":
                         value = new_note_id
+                    elif column == "guid":
+                        value = guid
                     values.append(value)
                 placeholders = ",".join("?" for _ in columns)
                 target_connection.execute(
                     f"INSERT INTO notes ({','.join(columns)}) VALUES ({placeholders})",
                     values,
                 )
+                existing_guid_decks.add((guid, deck_name))
 
             incoming_cards = incoming_connection.execute("SELECT * FROM cards").fetchall()
             for incoming_card in incoming_cards:
@@ -1932,6 +1975,7 @@ def create_app() -> Flask:
         except (OSError, UnicodeDecodeError, ValueError) as error:
             (CSV_DIR / filename).unlink(missing_ok=True)
             return jsonify(error=f"CSVを読み込めません: {error}"), 400
+        content = serialize_vocabulary(rows)
         return jsonify(file=filename, content=content, rows=rows)
 
     @app.post("/api/apkg/save")
@@ -2239,6 +2283,7 @@ def create_app() -> Flask:
             rows = read_vocabulary_csv(content)
         except ValueError as error:
             return jsonify(error=f"保存済みCSVを読み込めません: {error}"), 400
+        content = serialize_vocabulary(rows)
         return jsonify(content=content, rows=rows, fields=CSV_FIELDS, file=path.name)
 
     @app.put("/api/csv")
@@ -2254,10 +2299,10 @@ def create_app() -> Flask:
         if not isinstance(content, str) or len(content) > 2_000_000:
             return jsonify(error="CSVデータがありません、またはサイズ上限を超えています。"), 400
         try:
-            read_vocabulary_csv(content)
+            rows = read_vocabulary_csv(content)
         except ValueError as error:
             return jsonify(error=str(error)), 400
-        atomic_write(path, content)
+        atomic_write(path, serialize_vocabulary(rows))
         return jsonify(saved=True, file=path.name)
 
     @app.post("/api/csv/map")
@@ -2316,11 +2361,17 @@ def create_app() -> Flask:
         except ValueError as error:
             return jsonify(error=str(error)), 400
         if path.is_file():
-            return send_file(
-                path,
-                as_attachment=True,
-                download_name=path.name,
+            try:
+                rows = read_vocabulary_csv(path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeDecodeError, ValueError) as error:
+                return jsonify(error=f"保存済みCSVを読み込めません: {error}"), 400
+            content = serialize_vocabulary(rows)
+            return Response(
+                content,
                 mimetype="text/csv",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{secure_filename(path.name)}"',
+                },
             )
         if request.args.get("file"):
             return jsonify(error=f"保存済みCSVが見つかりません: {path.name}"), 404

@@ -587,6 +587,7 @@ def generate_gemini_csv(
         "part_of_speechは日本語の品詞名にし、名/形/動/副はそれぞれ名詞/形容詞/動詞/副詞です。"
         "meaningは見出し語の意味、english_exampleとjapanese_translationは例文とその和訳、"
         "lessonとpage_numberは印刷された値です。英語の綴りと句読点を保ち、日本語の不要な空白と発音記号は除いてください。"
+        "lessonには「Lesson 10」のようにLessonと番号だけを出力し、「Read」「Word Square」など後ろのサブタイトルは含めないでください。"
         "意味と例文訳を混ぜないでください。"
         "画面に印刷された赤字も黒字と同様に読み取ってください。"
         "発音記号は英単語欄に含めないでください。"
@@ -628,7 +629,14 @@ def parse_gemini_vocabulary_json(content: str) -> list[dict[str, str]]:
             raise ValueError(
                 f"GeminiのJSON出力の{row_number}件目に文字列以外の値があります。"
             )
-        rows.append({field: entry[field].strip() for field in CSV_FIELDS})
+        row = {field: entry[field].strip() for field in CSV_FIELDS}
+        lesson_match = re.fullmatch(
+            r"(?i)(?:lesson\s+)?(\d+)(?:-\d+)?(?:\s+.*)?",
+            row["lesson"],
+        )
+        if lesson_match:
+            row["lesson"] = f"Lesson {lesson_match.group(1)}"
+        rows.append(row)
     return rows
 
 
@@ -647,6 +655,7 @@ def generate_gemini_csv_from_images(
         "part_of_speechは日本語の品詞名にし、名/形/動/副はそれぞれ名詞/形容詞/動詞/副詞です。"
         "meaningは見出し語の意味、english_exampleとjapanese_translationは例文とその和訳、"
         "lessonとpage_numberは印刷された値です。英語の綴りと句読点を保ち、日本語の不要な空白と発音記号は除いてください。"
+        "lessonには「Lesson 10」のようにLessonと番号だけを出力し、「Read」「Word Square」など後ろのサブタイトルは含めないでください。"
         "意味と例文訳を混ぜないでください。"
         "発音記号は英単語欄に含めないでください。"
         "判読できない値は空文字にし、各行は指定されたすべての列を含めてください。"

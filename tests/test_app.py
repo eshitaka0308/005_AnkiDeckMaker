@@ -2,6 +2,7 @@ import csv
 import datetime
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import time
@@ -71,6 +72,26 @@ class AppTests(unittest.TestCase):
             content_type="multipart/form-data",
         )
         self.assertEqual(rejected.status_code, 400)
+
+    def test_photo_list_includes_file_modification_times_for_sorting(self):
+        photo_dir = self.data_dir / "Photo"
+        older_photo = photo_dir / "lesson-2.jpg"
+        newer_photo = photo_dir / "lesson-10.jpg"
+        Image.new("RGB", (10, 10), "white").save(older_photo)
+        Image.new("RGB", (10, 10), "white").save(newer_photo)
+        older_photo_time = 1_700_000_000
+        newer_photo_time = 1_700_000_100
+        os.utime(older_photo, (older_photo_time, older_photo_time))
+        os.utime(newer_photo, (newer_photo_time, newer_photo_time))
+
+        response = self.client.get("/api/photos")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([photo["name"] for photo in response.json], ["lesson-10.jpg", "lesson-2.jpg"])
+        self.assertEqual(
+            [photo["modified"] for photo in response.json],
+            [newer_photo_time, older_photo_time],
+        )
 
     def test_ocr_preprocesses_and_upscales_low_resolution_image(self):
         image_path = self.data_dir / "Photo" / "lesson.jpg"
@@ -496,6 +517,24 @@ class AppTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "文字列以外"):
             app_module.parse_gemini_vocabulary_json(json.dumps([valid_row]))
 
+    def test_gemini_lesson_names_discard_printed_subtitles(self):
+        rows = []
+        for lesson in (
+            "Lesson 10 Read",
+            "Lesson 10 Word Square",
+            "12-2",
+            "12-3",
+        ):
+            entry = {field: "" for field in app_module.CSV_FIELDS}
+            entry["lesson"] = lesson
+            entry["english_word"] = "apple"
+            rows.extend(app_module.parse_gemini_vocabulary_json(json.dumps([entry])))
+
+        self.assertEqual(
+            [row["lesson"] for row in rows],
+            ["Lesson 10", "Lesson 10", "Lesson 12", "Lesson 12"],
+        )
+
     def test_csv_list_creates_a_selectable_starter_when_directory_is_empty(self):
         response = self.client.get("/api/csv-files")
         self.assertEqual(response.json["files"], ["vocabulary.csv"])
@@ -619,6 +658,7 @@ class AppTests(unittest.TestCase):
         self.assertIn('id="ocr-photo-list"'.encode(), page.data)
         self.assertNotIn("写真を選択して読み込む".encode(), page.data)
         self.assertNotIn("01 / PHOTO".encode(), page.data)
+        self.assertIn('id="ocr-photo-sort"'.encode(), page.data)
         self.assertIn("CSVを読み込む".encode(), page.data)
         self.assertIn("絞り込みを実行".encode(), page.data)
         self.assertIn('id="apkg-filter-table"'.encode(), page.data)

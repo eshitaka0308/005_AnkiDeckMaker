@@ -19,6 +19,7 @@ const DEFAULT_PRESET = {
 
 let presets = [];
 let loadedCsvFile = "";
+let ocrPhotos = [];
 let googleLoadedCsvFile = "";
 let googlePickerSessionId = "";
 let googlePhotosConfigured = false;
@@ -59,8 +60,24 @@ async function uploadPhoto(blob, filename) {
 }
 
 async function refreshPhotos() {
-  const photos = await requestJson("/api/photos");
+  ocrPhotos = await requestJson("/api/photos");
+  renderOcrPhotos();
+}
+
+function renderOcrPhotos() {
   const list = document.querySelector("#ocr-photo-list");
+  const selectedPhotos = new Set(
+    [...list.querySelectorAll("input:checked")].map((input) => input.value),
+  );
+  const sortOrder = document.querySelector("#ocr-photo-sort").value;
+  const photos = [...ocrPhotos].sort((a, b) => {
+    if (sortOrder.startsWith("name")) {
+      const comparison = a.name.localeCompare(b.name, "ja", { numeric: true, sensitivity: "base" });
+      return sortOrder === "name-asc" ? comparison : -comparison;
+    }
+    const comparison = a.modified - b.modified;
+    return sortOrder === "modified-asc" ? comparison : -comparison;
+  });
   list.replaceChildren();
   for (const photo of photos) {
     const row = document.createElement("div");
@@ -69,6 +86,7 @@ async function refreshPhotos() {
     checkbox.type = "checkbox";
     checkbox.value = photo.name;
     checkbox.id = `ocr-photo-${photo.name}`;
+    checkbox.checked = selectedPhotos.has(photo.name);
     const label = document.createElement("label");
     label.htmlFor = checkbox.id;
     label.textContent = "選択";
@@ -310,6 +328,8 @@ document.querySelector("#ocr-photo-list").addEventListener("change", () => {
   document.querySelector("#ocr-progress").hidden = true;
   resetGeneratedCsv();
 });
+
+document.querySelector("#ocr-photo-sort").addEventListener("change", renderOcrPhotos);
 
 document.querySelector("#load-csv").addEventListener("click", async () => {
   const filename = document.querySelector("#csv-file").value;

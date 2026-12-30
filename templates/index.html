@@ -48,6 +48,13 @@
         <h3>2. 写真を選択し、必要ならローカルOCRで確認</h3>
         <div class="ocr-row">
           <label for="ocr-photo">OCRする写真</label>
+          <label for="ocr-photo-sort">並び順</label>
+          <select id="ocr-photo-sort" aria-label="写真の並び順">
+            <option value="modified-desc">更新日時（新しい順）</option>
+            <option value="modified-asc">更新日時（古い順）</option>
+            <option value="name-asc">ファイル名（昇順）</option>
+            <option value="name-desc">ファイル名（降順）</option>
+          </select>
           <div id="ocr-photo-list" class="ocr-photo-list"></div>
           <button id="run-ocr" class="button secondary">OCRを実行</button>
         </div>
